@@ -1,0 +1,717 @@
+# Campos aceitam min e max: valor em números, tamanho em textos e quantidade em listas.
+# A seção "realtime" é uma extensão do formato padrão (ver A-018).
+contract_version: 1
+status: approved
+
+project:
+  name: boardlier
+  description: "Mesa virtual para 2 a 12 pessoas jogarem a mesma partida, cada uma no seu celular, sem receber no aparelho o que não pode ver. O app é a mesa, não o juiz: não valida as regras do jogo."
+  backend_dir: boardlier-backend
+  frontend_dir: boardlier-frontend
+  stack_overrides:
+    backend: { nestjs: "12", realtime: socket.io, database: postgresql, orm: prisma }
+
+actors:
+  - { name: player, description: "Convidado com nome e token. Cria sala, entra com código, joga e conversa. Quem cria a sala é o anfitrião dela: começa a partida, remove jogador e passa a vez de quem sumiu. Anfitrião é uma condição na sala, não um papel do token." }
+
+glossary:
+  - { term: Convidado, code: Guest, meaning: "Pessoa identificada só por nome e token, sem conta." }
+  - { term: Sala, code: Room, meaning: "Lugar com código onde os jogadores se reúnem antes e durante a partida." }
+  - { term: Assento, code: Seat, meaning: "Lugar numerado de um convidado na sala. Continua dele se a conexão cair." }
+  - { term: Anfitrião, code: host, meaning: "Assento que comanda a sala. Começa com quem a criou e só é transferido por ausência. Sair da partida não tira o cargo." }
+  - { term: Cópia do jogo, code: GameDefinition, meaning: "Configuração do jogo copiada para a sala. Editar o jogo depois não muda a partida." }
+  - { term: Partida, code: Match, meaning: "O jogo em andamento: vez, cartas, peças, dados e dados dos jogadores." }
+  - { term: Jogada, code: MatchAction, meaning: "Ação que muda a partida e aumenta o seq." }
+  - { term: Visão, code: MatchView, meaning: "O que um assento pode ver da partida." }
+  - { term: Instrumento principal, code: MainInstrument, meaning: "O que ocupa o meio da tela: tabuleiro, cartas ou comunicação." }
+  - { term: Monte, code: deck, meaning: "Cartas para comprar." }
+  - { term: Descarte, code: discard, meaning: "Pilha de cartas descartadas. Só a de cima aparece." }
+  - { term: Mesa, code: table, meaning: "Cartas jogadas no centro, abertas ou viradas." }
+  - { term: Peça, code: PieceInstance, meaning: "Peça colocada na mesa, a partir de um modelo (PieceDefinition)." }
+  - { term: Dado do jogador, code: PlayerField, meaning: "Campo que cada jogador acompanha, como vida ou dinheiro. Público ou privado." }
+  - { term: Ampulheta, code: timer, meaning: "Contagem de tempo da mesa, pelo relógio do servidor." }
+  - { term: Chat da partida, code: ChatMessage, meaning: "Conversa auxiliar. Não é jogada." }
+
+enums:
+  RoomStatus: [WAITING, STARTED]
+  MatchStatus: [ACTIVE, FINISHED]
+  MainInstrument: [BOARD, CARDS, COMMUNICATION]
+  GameMode: [VERSUS, COOPERATIVE]
+  WinCondition: [FIRST_OUT, LAST_STANDING, FIRST_OUT_LOSES]   # primeiro a sair vence | vence quem sobrar | primeiro a sair perde e a partida acaba
+  LossCondition: [ANY_OUT, ALL_OUT]
+  GroupResult: [WON, LOST]
+  PieceShape: [PAWN, DISC, CUBE, FLAG, HOUSE, MARKER, STAR, ROOK, KNIGHT, BISHOP, QUEEN, KING]
+  ActionType: [draw, flip, play, disc, back, give, tpick, tdisc, tflip, tclear, dpick, mix, put, move, rot, rm, roll, time, pass, field, exit, msg, gfim]
+
+bounded_contexts:
+  - name: identity
+    type: generic
+    purpose: "Cria o convidado e emite o token usado no REST e no socket."
+    depends_on: []
+    aggregates:
+      - name: Guest
+        plural: Guests
+        fields:
+          - { name: name, type: string, required: true, min: 1, max: 20 }
+          - { name: createdAt, type: datetime, required: true }
+        rules:
+          - { id: BR-001, text: "O convidado do token precisa existir.", error: GuestNotFound, kind: not-found }
+
+  - name: matches
+    type: core
+    purpose: "Salas, assentos e partida: aplica as jogadas em ordem e envia a cada assento só o que ele pode ver."
+    depends_on:
+      - { context: identity, via: api, reason: "Buscar o nome do convidado ao ocupar um assento." }
+    aggregates:
+      - name: Room
+        plural: Rooms
+        fields:
+          - { name: code, type: string, required: true, min: 6, max: 6 }
+          - { name: status, type: "enum:RoomStatus", required: true }
+          - { name: hostSeatNumber, type: integer, required: true }
+          - { name: isFirstPlayerRandom, type: boolean, required: true }
+          - { name: game, type: GameDefinition, required: true }
+          - { name: seats, type: "list:Seat", required: true }
+          - { name: matchId, type: uuid, required: false }
+          - { name: expiresAt, type: datetime, required: true }
+          - { name: createdAt, type: datetime, required: true }
+        entities:
+          - name: Seat                     # único por sala e número, e por sala e convidado
+            fields:
+              - { name: number, type: integer, required: true, min: 1, max: 12 }
+              - { name: guestId, type: uuid, required: true }
+              - { name: name, type: string, required: true }
+          - name: GameDefinition
+            fields:
+              - { name: name, type: string, required: true, min: 1, max: 50 }
+              - { name: minPlayers, type: integer, required: true, min: 2, max: 12 }
+              - { name: maxPlayers, type: integer, required: true, min: 2, max: 12 }
+              - { name: mainInstrument, type: "enum:MainInstrument", required: true }
+              - { name: hasPieces, type: boolean, required: true }
+              - { name: hasCards, type: boolean, required: true }
+              - { name: hasDice, type: boolean, required: true }
+              - { name: hasTimer, type: boolean, required: true }
+              - { name: hasChat, type: boolean, required: true }
+              - { name: allowsPrivateMessages, type: boolean, required: true }
+              - { name: boardColumns, type: integer, required: false, min: 2, max: 30 }
+              - { name: boardRows, type: integer, required: false, min: 2, max: 30 }
+              - { name: diceCount, type: integer, required: false, min: 1, max: 10 }
+              - { name: diceSides, type: integer, required: false, min: 2, max: 100 }
+              - { name: timerSeconds, type: integer, required: false, min: 10, max: 600 }
+              - { name: hasTurns, type: boolean, required: true }
+              - { name: mode, type: "enum:GameMode", required: true }
+              - { name: winCondition, type: "enum:WinCondition", required: false }
+              - { name: lossCondition, type: "enum:LossCondition", required: false }
+              - { name: initialHandSize, type: integer, required: true, min: 0, max: 30 }
+              - { name: isHandPublic, type: boolean, required: true }
+              - { name: cards, type: "list:CardDefinition", required: true }
+              - { name: pieces, type: "list:PieceDefinition", required: true }
+              - { name: playerFields, type: "list:PlayerFieldDefinition", required: true }
+              - { name: startingPieces, type: "list:StartingPiece", required: true }
+          - name: CardDefinition
+            fields:
+              - { name: key, type: string, required: true }
+              - { name: name, type: string, required: true }
+              - { name: suit, type: string, required: false }
+              - { name: text, type: text, required: false }
+              - { name: color, type: string, required: true }
+              - { name: quantity, type: integer, required: true, min: 1, max: 99 }
+          - name: PieceDefinition          # quantity 0 = livre
+            fields:
+              - { name: key, type: string, required: true }
+              - { name: name, type: string, required: true }
+              - { name: shape, type: "enum:PieceShape", required: true }
+              - { name: color, type: string, required: true }
+              - { name: quantity, type: integer, required: true, min: 0, max: 99 }
+              - { name: sizePercent, type: integer, required: true, min: 2, max: 30 }
+          - name: PlayerFieldDefinition
+            fields:
+              - { name: key, type: string, required: true }
+              - { name: name, type: string, required: true, min: 1, max: 24 }
+              - { name: isNumeric, type: boolean, required: true }
+              - { name: isPublic, type: boolean, required: true }
+              - { name: initialValue, type: string, required: true }
+          - name: StartingPiece            # x e y em % da mesa, de 0 a 100
+            fields:
+              - { name: pieceKey, type: string, required: true }
+              - { name: x, type: decimal, required: true, min: 0, max: 100 }
+              - { name: y, type: decimal, required: true, min: 0, max: 100 }
+              - { name: rotation, type: integer, required: true, min: 0, max: 359 }
+        value_objects: []
+        transitions:
+          - { from: null, to: WAITING, operation: createRoom, rules: [BR-009, BR-010, BR-011] }
+          - { from: WAITING, to: STARTED, operation: startRoom, rules: [BR-004, BR-005, BR-006] }
+        events:
+          - { name: RoomExpired, operation: expireIdleRooms, payload: [{ name: matchId, type: uuid, required: false }] }
+        rules:
+          - { id: BR-002, text: "A sala do código informado precisa existir.", error: RoomNotFound, kind: not-found }
+          - { id: BR-003, text: "A sala não aceita mais pessoas que o máximo de jogadores do jogo.", error: RoomFull, kind: conflict }
+          - { id: BR-004, text: "Só dá para entrar numa sala, ou começá-la, enquanto ela está em espera. Quem já tem assento recebe o mesmo assento, mesmo depois do começo.", error: RoomAlreadyStarted, kind: conflict }
+          - { id: BR-005, text: "Só o anfitrião começa a partida e remove jogador.", error: HostOnly, kind: forbidden }
+          - { id: BR-006, text: "A partida só começa com pelo menos o mínimo de jogadores do jogo.", error: NotEnoughPlayers, kind: rule }
+          - { id: BR-007, text: "O assento informado precisa existir na sala.", error: SeatNotFound, kind: not-found }
+          - { id: BR-008, text: "O anfitrião não pode remover a si mesmo.", error: HostCannotBeRemoved, kind: rule }
+          - { id: BR-009, text: "O mínimo de jogadores não pode ser maior que o máximo.", error: InvalidPlayerRange, kind: validation }
+          - { id: BR-010, text: "Um jogo tem no máximo 500 cartas diferentes.", error: TooManyCards, kind: validation }
+          - { id: BR-011, text: "A cópia do jogo precisa ser coerente: chaves sem repetição, peças iniciais que existem e as opções de cada instrumento ligado preenchidas (tabuleiro, dados, ampulheta, condição de vitória ou de derrota).", error: InvalidGameDefinition, kind: validation }
+
+      - name: Match
+        plural: Matches
+        fields:
+          - { name: roomId, type: uuid, required: true }
+          - { name: seq, type: integer, required: true }
+          - { name: status, type: "enum:MatchStatus", required: true }
+          - { name: state, type: MatchState, required: true }
+          - { name: previousState, type: MatchState, required: false }
+          - { name: events, type: "list:MatchEvent", required: true }
+          - { name: createdAt, type: datetime, required: true }
+        entities:
+          - name: MatchState               # nunca sai do servidor; só a MatchView sai
+            fields:
+              - { name: players, type: "list:MatchPlayer", required: true }
+              - { name: currentSeatNumber, type: integer, required: false }
+              - { name: round, type: integer, required: true }
+              - { name: turnNumber, type: integer, required: true }
+              - { name: deck, type: "list:CardInstance", required: true }
+              - { name: discard, type: "list:CardInstance", required: true }
+              - { name: table, type: "list:TableCard", required: true }
+              - { name: pieces, type: "list:PieceInstance", required: true }
+              - { name: dice, type: "list:integer", required: true }
+              - { name: timerEndsAt, type: datetime, required: false }
+              - { name: messages, type: "list:MatchMessage", required: true }
+              - { name: loserSeatNumber, type: integer, required: false }   # só em FIRST_OUT_LOSES
+              - { name: winnerSeatNumber, type: integer, required: false }
+              - { name: groupResult, type: "enum:GroupResult", required: false }
+          - name: MatchPlayer
+            fields:
+              - { name: seatNumber, type: integer, required: true }
+              - { name: name, type: string, required: true }
+              - { name: hand, type: "list:CardInstance", required: true }
+              - { name: fieldValues, type: "list:PlayerFieldValue", required: true }
+              - { name: exitOrder, type: integer, required: false }
+          - name: PlayerFieldValue
+            fields:
+              - { name: fieldKey, type: string, required: true }
+              - { name: value, type: string, required: true }
+          - name: CardInstance
+            fields:
+              - { name: cardId, type: uuid, required: true }
+              - { name: cardKey, type: string, required: true }
+          - name: TableCard
+            fields:
+              - { name: cardId, type: uuid, required: true }
+              - { name: cardKey, type: string, required: true }
+              - { name: seatNumber, type: integer, required: true }
+              - { name: isFaceDown, type: boolean, required: true }
+          - name: PieceInstance            # a ordem da lista é a de empilhamento
+            fields:
+              - { name: pieceId, type: uuid, required: true }
+              - { name: pieceKey, type: string, required: true }
+              - { name: x, type: decimal, required: true }
+              - { name: y, type: decimal, required: true }
+              - { name: rotation, type: integer, required: true }
+          - name: MatchMessage             # só quando a comunicação é o instrumento principal
+            fields:
+              - { name: seatNumber, type: integer, required: true }
+              - { name: targetSeatNumber, type: integer, required: false }
+              - { name: text, type: string, required: true }
+          - name: MatchEvent               # únicos por partida: seq e cid
+            fields:
+              - { name: seq, type: integer, required: true }
+              - { name: seatNumber, type: integer, required: true }
+              - { name: cid, type: uuid, required: false }
+              - { name: type, type: "enum:ActionType", required: true }
+              - { name: undoneSeq, type: integer, required: false }
+              - { name: turnNumber, type: integer, required: true }
+              - { name: data, type: MatchEventData, required: true }
+              - { name: createdAt, type: datetime, required: true }
+          - name: MatchEventData           # pedido do cliente mais o que o servidor resolveu
+            fields:
+              - { name: count, type: integer, required: false }
+              - { name: cardId, type: uuid, required: false }
+              - { name: cardKey, type: string, required: false }
+              - { name: isFaceDown, type: boolean, required: false }
+              - { name: includesDiscard, type: boolean, required: false }
+              - { name: deckOrder, type: "list:uuid", required: false }
+              - { name: pieceId, type: uuid, required: false }
+              - { name: pieceKey, type: string, required: false }
+              - { name: x, type: decimal, required: false }
+              - { name: y, type: decimal, required: false }
+              - { name: dice, type: "list:integer", required: false }
+              - { name: timerEndsAt, type: datetime, required: false }
+              - { name: targetSeatNumber, type: integer, required: false }
+              - { name: fieldKey, type: string, required: false }
+              - { name: value, type: string, required: false }
+              - { name: text, type: string, required: false }
+              - { name: result, type: "enum:GroupResult", required: false }
+        value_objects: []
+        transitions:
+          - { from: null, to: ACTIVE, operation: startRoom, rules: [BR-006] }
+          - { from: ACTIVE, to: FINISHED, operation: submitAction, rules: [BR-014, BR-015, BR-024] }   # exit ou gfim
+          - { from: ACTIVE, to: FINISHED, operation: removeSeat, rules: [BR-005] }                     # equivale ao exit do removido
+        events:
+          - { name: PlayerJoinedMatch, operation: joinMatch, payload: [{ name: seatNumber, type: integer, required: true }] }
+        rules:
+          - { id: BR-012, text: "A partida informada precisa existir.", error: MatchNotFound, kind: not-found }
+          - { id: BR-013, text: "Só quem tem assento na sala acessa a partida e o chat dela.", error: NotInMatch, kind: forbidden }
+          - { id: BR-014, text: "Partida encerrada não aceita jogada, desfazer nem mensagem.", error: MatchFinished, kind: rule }
+          - { id: BR-015, text: "Quem saiu da partida só assiste e lê, e não pode ser removido de novo. Exceção: o anfitrião que saiu ainda remove jogador e passa a vez de quem está desconectado.", error: PlayerOut, kind: rule }
+          - { id: BR-016, text: "Em jogo com turnos, só quem está na vez age. Mudar dado de jogador (field), sair (exit) e registrar o resultado do grupo (gfim) valem fora da vez.", error: NotYourTurn, kind: rule }
+          - { id: BR-017, text: "A carta, peça, dado ou jogador da ação precisa existir e estar ao alcance: carta da própria mão ou da mesa, e jogador que ainda não saiu.", error: InvalidTarget, kind: rule }
+          - { id: BR-018, text: "Não dá para comprar nem virar carta com o monte vazio.", error: EmptyDeck, kind: rule }
+          - { id: BR-019, text: "Uma peça com quantidade definida não pode passar dela na mesa.", error: PieceOutOfStock, kind: rule }
+          - { id: BR-020, text: "A ação só vale se o instrumento dela estiver ligado no jogo.", error: InstrumentOff, kind: rule }
+          - { id: BR-021, text: "Só dá para desfazer a própria última jogada, se ninguém agiu depois e se o tipo dela permitir (undo em realtime.actions).", error: UndoNotAllowed, kind: rule, question: Q-006 }
+          - { id: BR-022, text: "Dado privado só é mudado pelo dono. Dado público pode ser mudado por qualquer jogador em jogo.", error: FieldAccessDenied, kind: forbidden, question: Q-007 }
+          - { id: BR-023, text: "Só o anfitrião, mesmo depois de sair da partida, passa a vez de outro jogador, e só se ele estiver desconectado.", error: PassNotAllowed, kind: forbidden }
+          - { id: BR-024, text: "Só jogo cooperativo aceita registrar vitória ou derrota do grupo.", error: NotCooperative, kind: rule }
+          - { id: BR-025, text: "Mensagem para um só jogador exige que o jogo permita mensagens privadas.", error: PrivateOff, kind: rule }
+
+  - name: chat
+    type: supporting
+    purpose: "Chat auxiliar da partida, separado das jogadas."
+    depends_on:
+      - { context: matches, via: api, reason: "Conferir assento, situação da partida, quem saiu e as opções de chat do jogo." }
+      - { context: matches, via: event, events: [PlayerJoinedMatch, RoomExpired], reason: "Enviar o estado do chat a quem entra e apagar as mensagens junto com a sala." }
+    aggregates:
+      - name: ChatMessage                  # único: matchId + seatNumber + cid
+        plural: ChatMessages
+        fields:
+          - { name: number, type: integer, required: true }   # crescente; dá a ordem
+          - { name: matchId, type: uuid, required: true }
+          - { name: seatNumber, type: integer, required: true }
+          - { name: targetSeatNumber, type: integer, required: false }
+          - { name: cid, type: uuid, required: true }
+          - { name: text, type: string, required: true, min: 1, max: 500 }
+          - { name: createdAt, type: datetime, required: true }
+        events: []
+        rules:
+          - { id: BR-026, text: "O chat auxiliar só existe se estiver ligado no jogo e a comunicação não for o instrumento principal.", error: ChatOff, kind: rule }
+          - { id: BR-027, text: "Cada jogador envia até 5 mensagens a cada 5 segundos.", error: TooFast, kind: rule }
+      - name: ChatReadMarker               # único: matchId + seatNumber
+        plural: ChatReadMarkers
+        fields:
+          - { name: matchId, type: uuid, required: true }
+          - { name: seatNumber, type: integer, required: true }
+          - { name: lastReadNumber, type: integer, required: true }
+        events: []
+        rules: []
+
+api:
+  prefix: /api
+  schemas:
+    # ---- REST
+    CreateGuestInput:
+      - { name: name, type: string, required: true, min: 1, max: 20 }
+    GuestSessionOutput:
+      - { name: id, type: uuid, required: true }
+      - { name: name, type: string, required: true }
+      - { name: accessToken, type: string, required: true }
+    CreateRoomInput:
+      - { name: game, type: GameData, required: true }
+      - { name: isFirstPlayerRandom, type: boolean, required: true }
+    RoomOutput:
+      - { name: id, type: uuid, required: true }
+      - { name: code, type: string, required: true }
+      - { name: status, type: "enum:RoomStatus", required: true }
+      - { name: gameName, type: string, required: true }
+      - { name: minPlayers, type: integer, required: true }
+      - { name: maxPlayers, type: integer, required: true }
+      - { name: hostSeatNumber, type: integer, required: true }
+      - { name: mySeatNumber, type: integer, required: false }
+      - { name: matchId, type: uuid, required: false }
+      - { name: seats, type: "list:SeatOutput", required: true }
+      - { name: expiresAt, type: datetime, required: true }
+    SeatOutput:
+      - { name: number, type: integer, required: true }
+      - { name: name, type: string, required: true }
+    # ---- Cópia do jogo: entra em createRoom e volta em joinMatch
+    GameData:
+      - { name: name, type: string, required: true, min: 1, max: 50 }
+      - { name: minPlayers, type: integer, required: true, min: 2, max: 12 }
+      - { name: maxPlayers, type: integer, required: true, min: 2, max: 12 }
+      - { name: mainInstrument, type: "enum:MainInstrument", required: true }
+      - { name: hasPieces, type: boolean, required: true }
+      - { name: hasCards, type: boolean, required: true }
+      - { name: hasDice, type: boolean, required: true }
+      - { name: hasTimer, type: boolean, required: true }
+      - { name: hasChat, type: boolean, required: true }
+      - { name: allowsPrivateMessages, type: boolean, required: true }
+      - { name: boardColumns, type: integer, required: false, min: 2, max: 30 }
+      - { name: boardRows, type: integer, required: false, min: 2, max: 30 }
+      - { name: diceCount, type: integer, required: false, min: 1, max: 10 }
+      - { name: diceSides, type: integer, required: false, min: 2, max: 100 }
+      - { name: timerSeconds, type: integer, required: false, min: 10, max: 600 }
+      - { name: hasTurns, type: boolean, required: true }
+      - { name: mode, type: "enum:GameMode", required: true }
+      - { name: winCondition, type: "enum:WinCondition", required: false }
+      - { name: lossCondition, type: "enum:LossCondition", required: false }
+      - { name: initialHandSize, type: integer, required: true, min: 0, max: 30 }
+      - { name: isHandPublic, type: boolean, required: true }
+      - { name: cards, type: "list:CardData", required: true }
+      - { name: pieces, type: "list:PieceData", required: true }
+      - { name: playerFields, type: "list:PlayerFieldData", required: true }
+      - { name: startingPieces, type: "list:StartingPieceData", required: true }
+    CardData:
+      - { name: key, type: string, required: true }
+      - { name: name, type: string, required: true }
+      - { name: suit, type: string, required: false }
+      - { name: text, type: text, required: false }
+      - { name: color, type: string, required: true }
+      - { name: quantity, type: integer, required: true, min: 1, max: 99 }
+    PieceData:
+      - { name: key, type: string, required: true }
+      - { name: name, type: string, required: true }
+      - { name: shape, type: "enum:PieceShape", required: true }
+      - { name: color, type: string, required: true }
+      - { name: quantity, type: integer, required: true, min: 0, max: 99 }
+      - { name: sizePercent, type: integer, required: true, min: 2, max: 30 }
+    PlayerFieldData:
+      - { name: key, type: string, required: true }
+      - { name: name, type: string, required: true, min: 1, max: 24 }
+      - { name: isNumeric, type: boolean, required: true }
+      - { name: isPublic, type: boolean, required: true }
+      - { name: initialValue, type: string, required: true }
+    StartingPieceData:
+      - { name: pieceKey, type: string, required: true }
+      - { name: x, type: decimal, required: true, min: 0, max: 100 }
+      - { name: y, type: decimal, required: true, min: 0, max: 100 }
+      - { name: rotation, type: integer, required: true, min: 0, max: 359 }
+    # ---- Socket: o cliente envia
+    JoinMatchInput:
+      - { name: matchId, type: uuid, required: true }
+    MatchActionInput:
+      - { name: cid, type: uuid, required: true }
+      - { name: type, type: "enum:ActionType", required: true }
+      - { name: data, type: MatchActionData, required: true }
+    MatchActionData:                       # quais campos cada tipo usa: realtime.actions
+      - { name: count, type: integer, required: false, min: 1 }
+      - { name: cardId, type: uuid, required: false }
+      - { name: isFaceDown, type: boolean, required: false }
+      - { name: includesDiscard, type: boolean, required: false }
+      - { name: pieceId, type: uuid, required: false }
+      - { name: pieceKey, type: string, required: false }
+      - { name: x, type: decimal, required: false, min: 0, max: 100 }
+      - { name: y, type: decimal, required: false, min: 0, max: 100 }
+      - { name: targetSeatNumber, type: integer, required: false }
+      - { name: fieldKey, type: string, required: false }
+      - { name: value, type: string, required: false }
+      - { name: text, type: string, required: false, min: 1, max: 500 }
+      - { name: result, type: "enum:GroupResult", required: false }
+    DragPieceInput:
+      - { name: pieceId, type: uuid, required: true }
+      - { name: x, type: decimal, required: true, min: 0, max: 100 }
+      - { name: y, type: decimal, required: true, min: 0, max: 100 }
+    UndoActionInput:
+      - { name: cid, type: uuid, required: true }
+    SendChatMessageInput:                  # sem targetSeatNumber = para todos
+      - { name: cid, type: uuid, required: true }
+      - { name: targetSeatNumber, type: integer, required: false }
+      - { name: text, type: string, required: true, min: 1, max: 500 }
+    ChatHistoryInput:                      # afterNumber na volta de queda, beforeNumber para as antigas
+      - { name: afterNumber, type: integer, required: false }
+      - { name: beforeNumber, type: integer, required: false }
+      - { name: page, type: integer, required: false, min: 1 }
+      - { name: limit, type: integer, required: false, min: 1, max: 100 }
+    MarkChatAsReadInput:
+      - { name: lastReadNumber, type: integer, required: true }
+    # ---- Socket: confirmações. code vem preenchido só com ok false
+    JoinMatchAck:
+      - { name: ok, type: boolean, required: true }
+      - { name: code, type: string, required: false }
+      - { name: seatNumber, type: integer, required: false }
+      - { name: game, type: GameData, required: false }
+    ActionAck:
+      - { name: ok, type: boolean, required: true }
+      - { name: code, type: string, required: false }
+      - { name: seq, type: integer, required: false }
+    ChatAck:
+      - { name: ok, type: boolean, required: true }
+      - { name: code, type: string, required: false }
+      - { name: number, type: integer, required: false }
+    ChatHistoryAck:
+      - { name: ok, type: boolean, required: true }
+      - { name: code, type: string, required: false }
+      - { name: items, type: "list:ChatMessageOutput", required: false }
+      - { name: total, type: integer, required: false }
+      - { name: page, type: integer, required: false }
+      - { name: limit, type: integer, required: false }
+    BasicAck:
+      - { name: ok, type: boolean, required: true }
+      - { name: code, type: string, required: false }
+    # ---- Socket: o servidor envia
+    MatchView:
+      - { name: matchId, type: uuid, required: true }
+      - { name: seq, type: integer, required: true }
+      - { name: serverTime, type: datetime, required: true }
+      - { name: status, type: "enum:MatchStatus", required: true }
+      - { name: mySeatNumber, type: integer, required: true }
+      - { name: currentSeatNumber, type: integer, required: false }
+      - { name: round, type: integer, required: true }
+      - { name: turnNumber, type: integer, required: true }
+      - { name: players, type: "list:PlayerView", required: true }
+      - { name: deckCount, type: integer, required: true }
+      - { name: discardCount, type: integer, required: true }
+      - { name: discardTop, type: CardView, required: false }
+      - { name: table, type: "list:TableCardView", required: true }
+      - { name: pieces, type: "list:PieceView", required: true }
+      - { name: dice, type: "list:integer", required: true }
+      - { name: timerEndsAt, type: datetime, required: false }
+      - { name: messages, type: "list:MatchMessageView", required: true }
+      - { name: loserSeatNumber, type: integer, required: false }
+      - { name: winnerSeatNumber, type: integer, required: false }
+      - { name: groupResult, type: "enum:GroupResult", required: false }
+      - { name: canUndo, type: boolean, required: true }
+      - { name: lastAction, type: ActionSummary, required: false }
+      - { name: recentActions, type: "list:ActionSummary", required: true, max: 20 }
+    PlayerView:                            # hand null = mão privada de outro jogador
+      - { name: seatNumber, type: integer, required: true }
+      - { name: name, type: string, required: true }
+      - { name: exitOrder, type: integer, required: false }
+      - { name: handCount, type: integer, required: true }
+      - { name: hand, type: "list:CardView", required: false }
+      - { name: fieldValues, type: "list:PlayerFieldView", required: true }
+    PlayerFieldView:                       # value null com isHidden true = privado de outro jogador
+      - { name: fieldKey, type: string, required: true }
+      - { name: isHidden, type: boolean, required: true }
+      - { name: value, type: string, required: false }
+    CardView:
+      - { name: cardId, type: uuid, required: true }
+      - { name: cardKey, type: string, required: true }
+    TableCardView:                         # cardKey null = carta virada, para todos
+      - { name: cardId, type: uuid, required: true }
+      - { name: cardKey, type: string, required: false }
+      - { name: seatNumber, type: integer, required: true }
+      - { name: isFaceDown, type: boolean, required: true }
+    PieceView:
+      - { name: pieceId, type: uuid, required: true }
+      - { name: pieceKey, type: string, required: true }
+      - { name: x, type: decimal, required: true }
+      - { name: y, type: decimal, required: true }
+      - { name: rotation, type: integer, required: true }
+    MatchMessageView:
+      - { name: seatNumber, type: integer, required: true }
+      - { name: targetSeatNumber, type: integer, required: false }
+      - { name: text, type: string, required: true }
+    ActionSummary:                         # o que o assento não pode saber vem null
+      - { name: seq, type: integer, required: true }
+      - { name: turnNumber, type: integer, required: true }
+      - { name: seatNumber, type: integer, required: true }
+      - { name: type, type: "enum:ActionType", required: true }
+      - { name: targetSeatNumber, type: integer, required: false }
+      - { name: count, type: integer, required: false }
+      - { name: cardKey, type: string, required: false }
+      - { name: isFaceDown, type: boolean, required: false }
+      - { name: pieceKey, type: string, required: false }
+      - { name: dice, type: "list:integer", required: false }
+      - { name: fieldKey, type: string, required: false }
+      - { name: value, type: string, required: false }
+      - { name: text, type: string, required: false }
+      - { name: result, type: "enum:GroupResult", required: false }
+    PieceDragged:
+      - { name: seatNumber, type: integer, required: true }
+      - { name: pieceId, type: uuid, required: true }
+      - { name: x, type: decimal, required: true }
+      - { name: y, type: decimal, required: true }
+    MatchPresence:
+      - { name: connectedSeatNumbers, type: "list:integer", required: true }
+      - { name: hostSeatNumber, type: integer, required: true }
+    ChatMessageOutput:
+      - { name: number, type: integer, required: true }
+      - { name: cid, type: uuid, required: true }
+      - { name: seatNumber, type: integer, required: true }
+      - { name: targetSeatNumber, type: integer, required: false }
+      - { name: text, type: string, required: true }
+      - { name: createdAt, type: datetime, required: true }
+    ChatState:
+      - { name: messages, type: "list:ChatMessageOutput", required: true, max: 50 }
+      - { name: unreadCount, type: integer, required: true }
+  endpoints:
+    - operation: createGuest
+      context: identity
+      aggregate: Guest
+      method: POST
+      path: /guests
+      access: public
+      request: CreateGuestInput
+      response: GuestSessionOutput
+      rules: []
+    - operation: createRoom
+      context: matches
+      aggregate: Room
+      method: POST
+      path: /rooms
+      access: [player]
+      request: CreateRoomInput
+      response: RoomOutput
+      rules: [BR-001, BR-009, BR-010, BR-011]
+    - operation: getRoomByCode
+      context: matches
+      aggregate: Room
+      method: GET
+      path: /rooms/:code
+      access: [player]
+      response: RoomOutput
+      rules: [BR-002]
+    - operation: joinRoom
+      context: matches
+      aggregate: Room
+      method: POST
+      path: /rooms/:code/join
+      access: [player]
+      response: RoomOutput
+      rules: [BR-001, BR-002, BR-003, BR-004]
+    - operation: startRoom
+      context: matches
+      aggregate: Room
+      method: POST
+      path: /rooms/:code/start
+      access: [player]
+      response: RoomOutput
+      rules: [BR-002, BR-004, BR-005, BR-006]
+    - operation: removeSeat
+      context: matches
+      aggregate: Room
+      method: DELETE
+      path: /rooms/:code/seats/:number
+      access: [player]
+      rules: [BR-002, BR-005, BR-007, BR-008, BR-014, BR-015]
+
+# Extensão do formato: tudo que passa pelo Socket.IO (ver A-018)
+realtime:
+  transport: socket.io
+  auth: "O mesmo token do REST, no campo auth.token da conexão. Nunca na URL."
+  envelope: "As confirmações e mensagens do socket não usam o envelope das respostas HTTP. A confirmação é { ok, code, ... }, e code é o error da regra violada."
+  generic_codes: [InvalidPayload, Unauthorized, InternalError]
+  client_events:
+    - { event: "match:join", operation: joinMatch, context: matches, aggregate: Match, access: [player], request: JoinMatchInput, response: JoinMatchAck, rules: [BR-012, BR-013] }
+    - { event: "match:action", operation: submitAction, context: matches, aggregate: Match, access: [player], request: MatchActionInput, response: ActionAck, rules: [BR-012, BR-013, BR-014, BR-015, BR-016, BR-017, BR-018, BR-019, BR-020, BR-022, BR-023, BR-024, BR-025] }
+    - { event: "match:drag", operation: dragPiece, context: matches, aggregate: Match, access: [player], request: DragPieceInput, rules: [BR-012, BR-013, BR-014, BR-015, BR-016, BR-017, BR-020] }   # sem confirmação; se violar regra, é ignorado
+    - { event: "match:undo", operation: undoAction, context: matches, aggregate: Match, access: [player], request: UndoActionInput, response: ActionAck, rules: [BR-012, BR-013, BR-014, BR-015, BR-021] }
+    - { event: "chat:send", operation: sendChatMessage, context: chat, aggregate: ChatMessage, access: [player], request: SendChatMessageInput, response: ChatAck, rules: [BR-012, BR-013, BR-014, BR-015, BR-017, BR-025, BR-026, BR-027] }
+    - { event: "chat:history", operation: getAllChatMessages, context: chat, aggregate: ChatMessage, access: [player], paginated: true, request: ChatHistoryInput, response: ChatHistoryAck, rules: [BR-012, BR-013, BR-026] }
+    - { event: "chat:read", operation: markChatAsRead, context: chat, aggregate: ChatReadMarker, access: [player], request: MarkChatAsReadInput, response: BasicAck, rules: [BR-012, BR-013, BR-026] }
+  server_events:
+    - { event: "match:view", context: matches, payload: MatchView, to: "Cada assento conectado, com a própria visão.", when: "Ao entrar e depois de cada jogada, desfazer ou remoção." }
+    - { event: "match:drag", context: matches, payload: PieceDragged, to: "Os outros assentos.", when: "Durante o arraste de uma peça." }
+    - { event: "match:presence", context: matches, payload: MatchPresence, to: "Todos os assentos.", when: "Quando alguém conecta ou cai, e quando o anfitrião muda." }
+    - { event: "chat:message", context: chat, payload: ChatMessageOutput, to: "Todos, ou só autor e destinatário se for privada.", when: "Depois de gravar a mensagem." }
+    - { event: "chat:state", context: chat, payload: ChatState, to: "Quem acabou de entrar.", when: "Ao entrar na partida, se o chat auxiliar existir." }
+  actions:                                 # undo: always | never | if_face_up (só se nenhuma carta envolvida estava virada)
+    - { type: draw, needs: hasCards, required: [], optional: [count], turn_bound: true, undo: never, effect: "Compra count cartas do monte (padrão 1). Se houver menos, compra as que restam." }
+    - { type: flip, needs: hasCards, required: [], optional: [], turn_bound: true, undo: never, effect: "Vira a carta de cima do monte, aberta, na mesa." }
+    - { type: play, needs: hasCards, required: [cardId], optional: [isFaceDown], turn_bound: true, undo: always, effect: "Joga carta da mão na mesa, aberta ou virada." }
+    - { type: disc, needs: hasCards, required: [cardId], optional: [], turn_bound: true, undo: always, effect: "Descarta carta da mão." }
+    - { type: back, needs: hasCards, required: [cardId], optional: [], turn_bound: true, undo: always, effect: "Devolve carta da mão ao fundo do monte." }
+    - { type: give, needs: hasCards, required: [cardId, targetSeatNumber], optional: [], turn_bound: true, undo: never, effect: "Dá carta da mão a outro jogador em jogo." }
+    - { type: tpick, needs: hasCards, required: [cardId], optional: [], turn_bound: true, undo: if_face_up, effect: "Pega carta da mesa para a mão." }
+    - { type: tdisc, needs: hasCards, required: [cardId], optional: [], turn_bound: true, undo: if_face_up, effect: "Descarta carta da mesa." }
+    - { type: tflip, needs: hasCards, required: [cardId], optional: [], turn_bound: true, undo: if_face_up, effect: "Vira ou desvira carta da mesa." }
+    - { type: tclear, needs: hasCards, required: [], optional: [], turn_bound: true, undo: if_face_up, effect: "Manda todas as cartas da mesa ao descarte." }
+    - { type: dpick, needs: hasCards, required: [], optional: [], turn_bound: true, undo: always, effect: "Pega a carta de cima do descarte. Descarte vazio é InvalidTarget." }
+    - { type: mix, needs: hasCards, required: [], optional: [includesDiscard], turn_bound: true, undo: never, effect: "Embaralha o monte, com ou sem o descarte. O servidor sorteia a ordem." }
+    - { type: put, needs: hasPieces, required: [pieceKey, x, y], optional: [], turn_bound: true, undo: always, effect: "Coloca uma peça na mesa." }
+    - { type: move, needs: hasPieces, required: [pieceId, x, y], optional: [], turn_bound: true, undo: always, effect: "Solta a peça na posição e a põe por cima das outras." }
+    - { type: rot, needs: hasPieces, required: [pieceId], optional: [], turn_bound: true, undo: always, effect: "Gira a peça 45 graus." }
+    - { type: rm, needs: hasPieces, required: [pieceId], optional: [], turn_bound: true, undo: always, effect: "Tira a peça da mesa." }
+    - { type: roll, needs: hasDice, required: [], optional: [], turn_bound: true, undo: never, effect: "Rola todos os dados. O servidor sorteia." }
+    - { type: time, needs: hasTimer, required: [], optional: [], turn_bound: true, undo: always, effect: "Vira a ampulheta. Se já estiver correndo, para." }
+    - { type: pass, needs: hasTurns, required: [], optional: [targetSeatNumber], turn_bound: true, undo: always, effect: "Passa a vez ao próximo em jogo. Com targetSeatNumber, o anfitrião passa a vez de quem está desconectado e não precisa estar na vez (BR-023)." }
+    - { type: field, needs: null, required: [fieldKey, value], optional: [targetSeatNumber], turn_bound: false, undo: always, effect: "Muda um dado do próprio jogador ou, com targetSeatNumber, de outro." }
+    - { type: exit, needs: null, required: [], optional: [], turn_bound: false, undo: never, effect: "Sai da partida. A mão vai ao descarte e a vez passa, se era dele. Pode encerrar a partida conforme winCondition ou lossCondition." }
+    - { type: msg, needs: COMMUNICATION, required: [text], optional: [targetSeatNumber], turn_bound: true, undo: always, effect: "Mensagem que é a jogada, quando a comunicação é o instrumento principal." }
+    - { type: gfim, needs: COOPERATIVE, required: [result], optional: [], turn_bound: false, undo: never, effect: "Registra a vitória ou a derrota do grupo e encerra a partida." }
+  guarantees:
+    - { id: RT-001, text: "As jogadas de uma partida passam por uma fila própria, uma por vez, mesmo em jogo sem turnos." }
+    - { id: RT-002, text: "Um cid já processado devolve a mesma resposta e não repete a jogada nem a mensagem." }
+    - { id: RT-003, text: "Autor, sorteios, ordem do monte, hora e identificadores são definidos no servidor. O autor é o assento da conexão. A ordem do monte nunca sai do servidor." }
+    - { id: RT-004, text: "Evento e novo estado são gravados na mesma transação, com seq + 1. Desfazer também soma 1 ao seq e grava undoneSeq." }
+    - { id: RT-005, text: "Depois de cada jogada, cada assento recebe a própria visão inteira. A cópia do jogo vai uma vez, na confirmação de match:join." }
+    - { id: RT-006, text: "Uma única função gera a visão do assento, e nenhum outro código envia estado de partida. Mão privada, dado privado e carta comprada só aparecem para o dono. Do monte, todos veem só a quantidade. Carta virada na mesa é verso para todos, inclusive quem a jogou. As mesmas regras valem para lastAction e recentActions." }
+    - { id: RT-007, text: "Mensagem privada, no chat ou como jogada, só é enviada a autor e destinatário. Isso inclui histórico, contagem de não lidas e lista de jogadas recentes." }
+    - { id: RT-008, text: "O cardId muda ao embaralhar, ao entrar virada na mesa e ao sair virada da mesa, para não dar para rastrear carta escondida." }
+    - { id: RT-009, text: "O arraste é enviado no máximo 15 vezes por segundo e não é gravado. Só soltar vira jogada (move). Se dois arrastam a mesma peça, vale quem soltou por último." }
+    - { id: RT-010, text: "O chat auxiliar não entra na fila nem muda o seq. Fica fora da última jogada, das recentes e do desfazer." }
+    - { id: RT-011, text: "Ao entrar, o assento recebe match:view, match:presence e, se houver chat, chat:state com as últimas 50 mensagens que pode ver e a quantidade de não lidas." }
+    - { id: RT-012, text: "Abrir o chat ou enviar mensagem marca como lido. lastReadNumber nunca diminui. Não há aviso de visto para os outros." }
+    - { id: RT-013, text: "Quem cai mantém o assento e aparece como desconectado. O token devolve o mesmo assento e a visão atual. Depois de reiniciar, o servidor retoma a partida do último seq gravado." }
+    - { id: RT-014, text: "A ampulheta usa o relógio do servidor. O app calcula o tempo restante com serverTime e timerEndsAt. Prazo vencido vale como ampulheta parada." }
+
+auth:
+  required: true
+  identity: Guest
+  roles_from: player
+  expires_in: 30d
+  issuer: boardlier
+  audience: boardlier-app
+
+frontend:
+  features:
+    - name: rooms                          # nome do convidado, criar sala, entrar com código, sala de espera
+      title: Salas
+      route: rooms
+      uses: [createGuest, createRoom, getRoomByCode, joinRoom, startRoom, removeSeat]
+    - name: matches                        # mesa e chat; a tela fica presa ao próprio assento
+      title: Partida
+      route: matches
+      uses: [joinMatch, submitAction, dragPiece, undoAction, removeSeat, sendChatMessage, getAllChatMessages, markChatAsRead]
+  home: rooms
+
+jobs:
+  - { name: transferAbsentHost, context: matches, trigger: "Anfitrião desconectado da partida há 2 minutos. O próximo assento conectado assume.", rules: [] }
+  - { name: expireIdleRooms, context: matches, trigger: "Periódico. Apaga sala, partida e eventos de salas com expiresAt vencido.", rules: [] }
+
+non_functional:
+  - { id: NF-001, text: "O código da sala tem 6 caracteres, sem 0, O, 1 e I, e há limite de tentativas por IP." }
+  - { id: NF-002, text: "Todo pedido, no REST e no socket, é validado por esquema, com limite de tamanho e de frequência." }
+  - { id: NF-003, text: "Textos de outros jogadores são sempre escapados na tela." }
+  - { id: NF-004, text: "Logs não registram mão, monte, mensagem privada nem token." }
+  - { id: NF-005, text: "Uma instância, sem Redis. A hospedagem precisa manter conexões abertas." }
+  - { id: NF-006, text: "O servidor expõe uma verificação de saúde." }
+  - { id: NF-007, text: "O app avisa quando a conexão cai e quando uma jogada é recusada." }
+  - { id: NF-008, text: "Teste de vazamento: em partidas aleatórias, nada do que é enviado traz carta, dado ou mensagem privada que o assento não pode ver." }
+  - { id: NF-009, text: "Teste de concorrência: 12 conexões agindo juntas em jogo sem turnos, com seq sem furo nem repetição." }
+  - { id: NF-010, text: "Teste de conservação: o total de cartas é o mesmo depois de qualquer sequência de jogadas." }
+
+out_of_scope:
+  - "Imagens: tabuleiro, cartas e peças por imagem, POST /assets e armazenamento S3. Estão na fase 4 do plano, mas os agents não suportam upload nem download de arquivos."
+  - "Modo de um aparelho só, criação e edição de jogos. Continuam no app atual."
+  - "Conta, catálogo de jogos na nuvem ou compartilhado."
+  - "Busca de partidas com desconhecidos, times e notificações."
+  - "Validação das regras do jogo."
+  - "Sair da sala de espera por conta própria. O plano só prevê a remoção pelo anfitrião."
+  - "Salvar a posição das peças de uma partida online como posição inicial do jogo."
+  - "Projeto Android e APK novo."
+
+assumptions:
+  - { id: A-001, text: "Salas e partida ficam no mesmo contexto (matches), e não em módulos separados como no plano. A troca de anfitrião, a remoção e a validade da sala dependem da partida, e separar criaria dependência em ciclo. O módulo games virou parte de Room, e maintenance virou jobs." }
+  - { id: A-002, text: "O token é um JWT com sub e roles, como os agents já implementam. Por isso o hash do token no banco, previsto no plano, não existe." }
+  - { id: A-003, text: "Os códigos de erro seguem o padrão do contrato: NOT_YOUR_TURN virou NotYourTurn, e assim por diante." }
+  - { id: A-004, text: "O id crescente do chat virou number, porque todo id é uuid implícito. A última mensagem lida saiu do assento e foi para ChatReadMarker, no contexto chat." }
+  - { id: A-005, text: "Os nomes das ações, inclusive gfim (resultado do cooperativo), são os do código atual. Os campos do jogo foram traduzidos, e o app converte ao criar a sala: nome=name, main=mainInstrument (tab=BOARD, cartas=CARDS, texto=COMMUNICATION), aux.*=has*, dn=diceCount, df=diceSides, sec=timerSeconds, turnos=hasTurns, modo=mode, vence=winCondition, perde=lossCondition, hand=initialHandSize, handPub=isHandPublic, priv=allowsPrivateMessages, start=startingPieces, fields=playerFields, id=key." }
+  - { id: A-006, text: "hasCards vai true também quando as cartas são o instrumento principal." }
+  - { id: A-007, text: "Quem pode ver cada dado e a mão é escolhido antes de criar a sala e já vai na cópia do jogo. O sorteio de quem começa vai em isFirstPlayerRandom." }
+  - { id: A-008, text: "Quem cria a sala ocupa o assento 1 e é o anfitrião. Quem entra ocupa o menor número livre. O nome do assento é o do convidado." }
+  - { id: A-009, text: "Antes do começo, removeSeat libera o assento. Durante a partida, equivale ao exit daquele jogador, que continua podendo ler, e segue winCondition ou lossCondition sem exceção: em FIRST_OUT o removido vence, e em FIRST_OUT_LOSES ele perde." }
+  - { id: A-010, text: "Se o anfitrião original voltar depois da troca, o novo continua no cargo." }
+  - { id: A-011, text: "startRoom cria a partida na mesma transação e devolve matchId." }
+  - { id: A-012, text: "expiresAt é 7 dias depois da última atividade: criar, entrar, começar, remover ou jogar. Mensagem no chat auxiliar não conta." }
+  - { id: A-013, text: "Além da última jogada, a visão leva as 20 mais recentes, com turnNumber, para manter o resumo da vez anterior e a lista de últimas jogadas do app atual. Mensagem privada como jogada só entra na lista de autor e destinatário." }
+  - { id: A-014, text: "guestId vem do token. Código, assento, seq, number, datas e identificadores são calculados pelo servidor." }
+  - { id: A-015, text: "O motor de jogadas fica no backend, extraído do código atual. Não há pacote compartilhado packages/engine nem monorepo: o frontend é um projeto à parte, entregue como APK (decisão da Q-004)." }
+  - { id: A-016, text: "Entrar não exige login: só nome e token de 30 dias no aparelho. Quem trocar de celular ou desinstalar perde o assento (decisão da Q-001)." }
+  - { id: A-017, text: "Os jogos criados ficam no aparelho. Só a cópia sobe ao criar a sala (decisão da Q-002)." }
+  - { id: A-018, text: "A seção realtime é aceita como extensão do formato neste projeto (decisão da Q-003)." }
+  - { id: A-019, text: "Cada sala tem uma partida só. Para jogar de novo, cria-se outra sala (decisão da Q-005)." }
+  - { id: A-020, text: "Em FIRST_OUT_LOSES, a primeira saída encerra a partida, preenche loserSeatNumber e deixa winnerSeatNumber vazio: todos os outros vencem. O app precisa oferecer essa opção e mostrar o perdedor." }
+  - { id: A-021, text: "O anfitrião que sai da partida continua no cargo enquanto estiver conectado. Só a ausência de 2 minutos transfere o cargo." }
+
+open_questions:
+  # Q-001 a Q-005 foram respondidas em 28/12/2026. Ver A-015 a A-019.
+  - { id: Q-006, question: "Confirma o desfazer limitado? Proposta: jogar carta aberta e descartar podem ser desfeitos. Comprar, virar, dar carta, embaralhar, rolar e sair, não. Com a partida encerrada, nada se desfaz.", impact: "BR-021 e a coluna undo das ações.", blocking: false }
+  - { id: Q-007, question: "Um jogador pode mudar o dado privado de outro? Proposta: não, só o público.", impact: "BR-022.", blocking: false }
+  - { id: Q-008, question: "Como a sala de espera descobre quem entrou e que a partida começou? O plano não tem evento para isso. Proposta: o app consulta getRoomByCode a cada 3 segundos.", impact: "Intervalo de consulta e limite de frequência dessa rota.", blocking: false }
+  - { id: Q-009, question: "O que fazer com um jogo que usa imagem ao criar uma sala? Proposta: o app avisa e não cria.", impact: "Aviso na criação da sala. O tabuleiro por imagem é o padrão do app atual, então isso afeta muitos jogos.", blocking: false }
+  - { id: Q-010, question: "Onde o servidor vai ficar hospedado?", impact: "Só a publicação. Função serverless comum não serve.", blocking: false }
+
+changelog: []

@@ -1,0 +1,143 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum RoomStatus {
+  WAITING
+  STARTED
+}
+
+enum MatchStatus {
+  ACTIVE
+  FINISHED
+}
+
+enum ActionType {
+  draw
+  flip
+  play
+  disc
+  back
+  give
+  tpick
+  tdisc
+  tflip
+  tclear
+  dpick
+  mix
+  put
+  move
+  rot
+  rm
+  roll
+  time
+  pass
+  field
+  exit
+  msg
+  gfim
+}
+
+model Guest {
+  id        String   @id @db.Uuid
+  name      String
+  createdAt DateTime @map("created_at")
+
+  @@map("guests")
+}
+
+model Room {
+  id                  String     @id @db.Uuid
+  code                String     @unique
+  status              RoomStatus
+  hostSeatNumber      Int        @map("host_seat_number")
+  isFirstPlayerRandom Boolean    @map("is_first_player_random")
+  /// GameDefinition
+  game                Json
+  matchId             String?    @unique @map("match_id") @db.Uuid
+  expiresAt           DateTime   @map("expires_at")
+  createdAt           DateTime   @map("created_at")
+  seats               Seat[]
+  match               Match?
+
+  @@index([expiresAt])
+  @@map("rooms")
+}
+
+model Seat {
+  roomId  String @map("room_id") @db.Uuid
+  number  Int
+  guestId String @map("guest_id") @db.Uuid
+  name    String
+  room    Room   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@id([roomId, number])
+  @@unique([roomId, guestId])
+  @@map("seats")
+}
+
+model Match {
+  id            String       @id @db.Uuid
+  roomId        String       @unique @map("room_id") @db.Uuid
+  seq           Int
+  status        MatchStatus
+  /// MatchState
+  state         Json
+  /// MatchState antes da última jogada, só quando ela pode ser desfeita
+  previousState Json?        @map("previous_state")
+  createdAt     DateTime     @map("created_at")
+  room          Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  events        MatchEvent[]
+
+  @@map("matches")
+}
+
+model MatchEvent {
+  matchId    String     @map("match_id") @db.Uuid
+  seq        Int
+  seatNumber Int        @map("seat_number")
+  cid        String?    @db.Uuid
+  type       ActionType
+  undoneSeq  Int?       @map("undone_seq")
+  turnNumber Int        @map("turn_number")
+  /// MatchEventData
+  data       Json
+  createdAt  DateTime   @map("created_at")
+  match      Match      @relation(fields: [matchId], references: [id], onDelete: Cascade)
+
+  @@id([matchId, seq])
+  @@unique([matchId, cid])
+  @@map("match_events")
+}
+
+model ChatMessage {
+  id               String   @id @db.Uuid
+  number           Int      @unique @default(autoincrement())
+  matchId          String   @map("match_id") @db.Uuid
+  seatNumber       Int      @map("seat_number")
+  targetSeatNumber Int?     @map("target_seat_number")
+  cid              String   @db.Uuid
+  text             String
+  createdAt        DateTime @map("created_at")
+
+  @@unique([matchId, seatNumber, cid])
+  @@index([matchId, number])
+  @@map("chat_messages")
+}
+
+model ChatReadMarker {
+  id             String @id @db.Uuid
+  matchId        String @map("match_id") @db.Uuid
+  seatNumber     Int    @map("seat_number")
+  lastReadNumber Int    @map("last_read_number")
+
+  @@unique([matchId, seatNumber])
+  @@map("chat_read_markers")
+}
