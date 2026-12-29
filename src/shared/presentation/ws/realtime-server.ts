@@ -1,5 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import type { DefaultEventsMap, Server, Socket } from 'socket.io';
+import { CLUSTER_BUS } from '../../application/cluster-bus.js';
+import type { ClusterBus } from '../../application/cluster-bus.js';
 import type { AuthenticatedUser } from '../../application/authenticated-user.js';
 
 /** O que o servidor sabe sobre uma conexão. Nada daqui vem do cliente. */
@@ -27,10 +29,27 @@ const matchRoom = (matchId: string) => `match:${matchId}`;
 const seatRoom = (matchId: string, seatNumber: number) =>
   `match:${matchId}:seat:${seatNumber}`;
 
-/** Único ponto de saída do Socket.IO: por assento ou para a partida. */
+interface MatchEmission {
+  readonly matchId: string;
+  readonly event: string;
+  readonly payload: object;
+  readonly exceptSeat?: number;
+}
+
+const EMIT = 'realtime.emit';
+
+/**
+ * Único ponto de saída do Socket.IO. `toSeat` e `toLocalMatch` alcançam só as
+ * conexões desta instância. `toMatch` alcança todas, e por isso o conteúdo
+ * passa pelo Redis: nunca o use com nada privado.
+ */
 @Injectable()
 export class RealtimeServer {
   private server?: RealtimeIoServer;
+
+  constructor(@Inject(CLUSTER_BUS) private readonly bus: ClusterBus) {
+    bus.subscribe<MatchEmission>(EMIT, (emission) => this.emit(emission));
+  }
 
   bind(server: RealtimeIoServer): void {
     this.server = server;
@@ -61,12 +80,16 @@ export class RealtimeServer {
     this.server?.to(seatRoom(matchId, seatNumber)).emit(event, payload);
   }
 
-  toMatch(
-    matchId: string,
-    event: string,
-    payload: object,
-    exceptSeat?: number,
-  ): void {
+  toLocalMatch(emission: MatchEmission): void {
+    this.emit(emission);
+  }
+
+  toMatch(emission: MatchEmission): Promise<void> {
+    this.emit(emission);
+    return this.bus.publish(EMIT, emission);
+  }
+
+  private emit({ matchId, event, payload, exceptSeat }: MatchEmission): void {
     const target = this.server?.to(matchRoom(matchId));
     if (exceptSeat === undefined) target?.emit(event, payload);
     else target?.except(seatRoom(matchId, exceptSeat)).emit(event, payload);

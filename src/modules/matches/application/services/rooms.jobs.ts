@@ -1,28 +1,39 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
+import { isOnVercel } from '../../../../shared/utils/is-on-vercel.js';
+import { MatchesService } from './matches.service.js';
 import { RoomsService } from './rooms.service.js';
 
-const HOST_CHECK_MS = 5_000;
+const HEARTBEAT_MS = 10_000;
 const EXPIRATION_CHECK_MS = 60 * 60 * 1000;
 
-/** Agenda dos `jobs` do contrato. Sem Redis nem BullMQ (NF-005). */
+/**
+ * Agenda dos `jobs` do contrato. O batimento roda em toda instância com alguém
+ * conectado. Na Vercel, quem apaga as salas é o cron de `vercel.json`.
+ */
 @Injectable()
 export class RoomsJobs {
   private readonly logger = new Logger(RoomsJobs.name);
   private readonly running = new Set<string>();
 
-  constructor(private readonly rooms: RoomsService) {}
+  constructor(
+    private readonly rooms: RoomsService,
+    private readonly matches: MatchesService,
+  ) {}
 
-  @Interval(HOST_CHECK_MS)
-  transferAbsentHost(): Promise<void> {
-    return this.runOnce('transferAbsentHost', () =>
-      this.rooms.transferAbsentHost(new Date()),
-    );
+  @Interval(HEARTBEAT_MS)
+  heartbeat(): Promise<void> {
+    return this.runOnce('heartbeat', async () => {
+      const now = new Date();
+      await this.matches.syncLocalMatches(now);
+      await this.rooms.transferAbsentHost(now);
+    });
   }
 
   @Interval(EXPIRATION_CHECK_MS)
-  expireIdleRooms(): Promise<void> {
-    return this.runOnce('expireIdleRooms', () =>
+  async expireIdleRooms(): Promise<void> {
+    if (isOnVercel()) return;
+    await this.runOnce('expireIdleRooms', () =>
       this.rooms.expireIdleRooms(new Date()),
     );
   }

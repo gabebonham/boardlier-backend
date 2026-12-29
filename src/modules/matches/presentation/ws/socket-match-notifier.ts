@@ -20,11 +20,20 @@ export class SocketMatchNotifier implements MatchNotifier {
     this.realtime.toSeat(view.matchId, view.mySeatNumber, 'match:view', view);
   }
 
-  sendDrag(matchId: string, drag: PieceDragged): void {
-    this.realtime.toMatch(matchId, 'match:drag', drag, drag.seatNumber);
+  sendDrag(matchId: string, drag: PieceDragged, isShared: boolean): void {
+    const exceptSeat = drag.seatNumber;
+    const emission = {
+      matchId,
+      event: 'match:drag',
+      payload: drag,
+      exceptSeat,
+    };
+    if (isShared) void this.realtime.toMatch(emission);
+    else this.realtime.toLocalMatch(emission);
   }
 
   sendPresence(matchId: string, presence: MatchPresenceOutput): void {
-    this.realtime.toMatch(matchId, 'match:presence', presence);
+    const event = 'match:presence';
+    this.realtime.toLocalMatch({ matchId, event, payload: presence });
   }
 }

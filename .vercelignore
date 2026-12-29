@@ -1,0 +1,16 @@
+# Este arquivo substitui o .gitignore no envio para a Vercel.
+.env
+.env.*
+.git
+.github
+.vercel
+node_modules
+dist
+coverage
+src/generated
+docs
+test
+Dockerfile
+docker-compose.yml
+*.log
+*.tsbuildinfo

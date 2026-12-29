@@ -1,80 +1,110 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
+import { PRESENCE_STORE } from '../ports/presence-store.js';
+import type { PresenceStore, SeatConnection } from '../ports/presence-store.js';
 
-interface PresenceEntry {
-  readonly connections: Map<string, number>;
-  /** Quando cada assento ficou sem conexão. */
-  readonly absentSince: Map<number, number>;
-  /** Vale para quem ainda não entrou, inclusive depois de reiniciar. */
-  readonly trackedSince: number;
-}
-
-/** Quem está conectado em cada partida. Fica só em memória. */
+/**
+ * As conexões desta instância e, pelo `PresenceStore`, as de todas. Se o store
+ * falha, valem as daqui: o jogo não para por causa da presença.
+ */
 @Injectable()
 export class MatchPresence {
-  private readonly matches = new Map<string, PresenceEntry>();
-  private readonly matchByConnection = new Map<string, string>();
+  private readonly local = new Map<string, SeatConnection>();
+  /** Partidas em que a última leitura viu alguém em outra instância. */
+  private readonly shared = new Set<string>();
 
-  connect(
-    connectionId: string,
-    matchId: string,
-    seatNumber: number,
-    now: Date,
-  ): void {
-    let entry = this.matches.get(matchId);
-    if (!entry) {
-      entry = {
-        connections: new Map(),
-        absentSince: new Map(),
-        trackedSince: now.getTime(),
-      };
-      this.matches.set(matchId, entry);
-    }
-    entry.connections.set(connectionId, seatNumber);
-    entry.absentSince.delete(seatNumber);
-    this.matchByConnection.set(connectionId, matchId);
+  constructor(@Inject(PRESENCE_STORE) private readonly store: PresenceStore) {}
+
+  async connect(connection: SeatConnection, now: Date): Promise<void> {
+    this.local.set(connection.connectionId, connection);
+    await this.attempt(this.store.keep([connection], now));
   }
 
   /** Devolve a partida que a conexão deixou, se havia uma. */
-  disconnect(connectionId: string, now: Date): string | null {
-    const matchId = this.matchByConnection.get(connectionId);
-    const entry = matchId && this.matches.get(matchId);
-    if (!matchId || !entry) return null;
-
-    this.matchByConnection.delete(connectionId);
-    const seatNumber = entry.connections.get(connectionId);
-    entry.connections.delete(connectionId);
-    if (entry.connections.size === 0) this.matches.delete(matchId);
-    else if (
-      seatNumber !== undefined &&
-      !this.connectedSeats(matchId).has(seatNumber)
-    ) {
-      entry.absentSince.set(seatNumber, now.getTime());
+  async disconnect(
+    connectionId: string,
+    graceMs: number,
+    now: Date,
+  ): Promise<string | null> {
+    const connection = this.local.get(connectionId);
+    if (!connection) return null;
+    this.local.delete(connectionId);
+    if (this.localSeats(connection.matchId).size === 0) {
+      this.shared.delete(connection.matchId);
     }
-    return matchId;
+    await this.attempt(this.store.release(connection, graceMs, now));
+    return connection.matchId;
+  }
+
+  async renew(now: Date): Promise<void> {
+    await this.attempt(this.store.keep([...this.local.values()], now));
   }
 
   matchOf(connectionId: string): string | null {
-    return this.matchByConnection.get(connectionId) ?? null;
+    return this.local.get(connectionId)?.matchId ?? null;
   }
 
-  connectedSeats(matchId: string): ReadonlySet<number> {
-    return new Set(this.matches.get(matchId)?.connections.values());
+  localSeats(matchId: string): ReadonlySet<number> {
+    return new Set(
+      [...this.local.values()]
+        .filter((connection) => connection.matchId === matchId)
+        .map((connection) => connection.seatNumber),
+    );
   }
 
-  /** Partidas com alguém conectado. */
-  activeMatchIds(): readonly string[] {
-    return [...this.matches.keys()];
+  localMatchIds(): ReadonlySet<string> {
+    return new Set([...this.local.values()].map(({ matchId }) => matchId));
   }
 
-  isAbsentFor(
+  /** Lembra se há alguém fora daqui, para o arraste não consultar o store. */
+  noteSeats(matchId: string, connectedSeats: Iterable<number>): void {
+    const local = this.localSeats(matchId);
+    const hasOthers = [...connectedSeats].some((seat) => !local.has(seat));
+    if (hasOthers && local.size > 0) this.shared.add(matchId);
+    else this.shared.delete(matchId);
+  }
+
+  mayHaveOtherInstances(matchId: string): boolean {
+    return this.shared.has(matchId);
+  }
+
+  async connectedSeats(
+    matchId: string,
+    now: Date,
+  ): Promise<ReadonlySet<number>> {
+    const local = this.localSeats(matchId);
+    try {
+      const { connectedSeats } = await this.store.read(matchId, now);
+      this.noteSeats(matchId, connectedSeats);
+      return new Set([...connectedSeats, ...local]);
+    } catch {
+      return local;
+    }
+  }
+
+  async isAbsentFor(
     matchId: string,
     seatNumber: number,
     durationMs: number,
     now: Date,
-  ): boolean {
-    const entry = this.matches.get(matchId);
-    if (!entry || this.connectedSeats(matchId).has(seatNumber)) return false;
-    const since = entry.absentSince.get(seatNumber) ?? entry.trackedSince;
-    return now.getTime() - since >= durationMs;
+  ): Promise<boolean> {
+    if (this.localSeats(matchId).has(seatNumber)) return false;
+    try {
+      const { connectedSeats, lastSeenAt, trackedSince } =
+        await this.store.read(matchId, now);
+      if (connectedSeats.has(seatNumber)) return false;
+      const since = lastSeenAt.get(seatNumber) ?? trackedSince;
+      return now.getTime() - since >= durationMs;
+    } catch {
+      // Sem saber quem está nas outras instâncias, ninguém perde o cargo.
+      return false;
+    }
+  }
+
+  private async attempt(work: Promise<void>): Promise<void> {
+    try {
+      await work;
+    } catch {
+      // Quem registra a queda é o store. A próxima renovação corrige.
+    }
   }
 }

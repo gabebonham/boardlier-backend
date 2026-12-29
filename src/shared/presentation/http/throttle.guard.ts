@@ -1,13 +1,17 @@
 import {
   HttpException,
   HttpStatus,
+  Inject,
   Injectable,
   SetMetadata,
 } from '@nestjs/common';
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
-import { WindowCounter } from './window-counter.js';
+import { SHARED_COUNTER } from '../../application/shared-counter.js';
+import type { SharedCounter } from '../../application/shared-counter.js';
+import { WindowCounter } from '../../utils/window-counter.js';
+import { getClientIp } from './client-ip.js';
 
 const THROTTLE = 'throttle';
 const WINDOW_MS = 60_000;
@@ -18,24 +22,33 @@ const DEFAULT_LIMIT = 600;
 /** Limite por minuto e por IP, só desta rota. */
 export const Throttle = (limit: number) => SetMetadata(THROTTLE, limit);
 
-/** Limite de frequência do REST (NF-002). O do socket fica no `WsHandler`. */
+/**
+ * Limite de frequência do REST (NF-002). O do socket fica no `WsHandler`. O geral
+ * conta por instância, para não consultar o Redis em todo pedido.
+ */
 @Injectable()
 export class ThrottleGuard implements CanActivate {
-  private readonly counter = new WindowCounter(WINDOW_MS);
+  private readonly local = new WindowCounter();
 
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly reflector: Reflector,
+    @Inject(SHARED_COUNTER) private readonly shared: SharedCounter,
+  ) {}
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     if (context.getType() !== 'http') return true;
-    const { ip = '' } = context.switchToHttp().getRequest<Request>();
+    const ip = getClientIp(context.switchToHttp().getRequest<Request>());
     const routeLimit = this.reflector.get<number | undefined>(
       THROTTLE,
       context.getHandler(),
     );
-    const key = routeLimit
-      ? `${ip} ${context.getClass().name}.${context.getHandler().name}`
-      : ip;
-    if (this.counter.add(key) > (routeLimit ?? DEFAULT_LIMIT)) {
+    const count = routeLimit
+      ? await this.shared.add(
+          `${context.getClass().name}.${context.getHandler().name}:${ip}`,
+          WINDOW_MS,
+        )
+      : this.local.add(ip, WINDOW_MS);
+    if (count > (routeLimit ?? DEFAULT_LIMIT)) {
       throw new HttpException(
         'Muitos pedidos. Tente de novo em um minuto.',
         HttpStatus.TOO_MANY_REQUESTS,

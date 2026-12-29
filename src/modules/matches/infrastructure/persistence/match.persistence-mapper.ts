@@ -33,7 +33,10 @@ export const toMatch = (row: MatchRow & { events: MatchEventRow[] }): Match =>
       status: row.status,
       state: row.state as unknown as MatchState,
       previousState: row.previousState as unknown as MatchState | null,
-      events: row.events.map(toMatchEvent),
+      // Fora da trava, outra instância pode gravar entre as duas consultas.
+      events: row.events
+        .filter((event) => event.seq <= row.seq)
+        .map(toMatchEvent),
       createdAt: row.createdAt,
     },
     new UniqueEntityId(row.id),

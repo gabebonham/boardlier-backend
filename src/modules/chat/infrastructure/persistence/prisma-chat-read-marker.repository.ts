@@ -12,7 +12,7 @@ export class PrismaChatReadMarkerRepository implements ChatReadMarkerRepository 
     matchId: string,
     seatNumber: number,
   ): Promise<ChatReadMarker | null> {
-    const row = await this.prisma.chatReadMarker.findUnique({
+    const row = await this.prisma.db().chatReadMarker.findUnique({
       where: { matchId_seatNumber: { matchId, seatNumber } },
     });
     if (!row) return null;
@@ -22,7 +22,7 @@ export class PrismaChatReadMarkerRepository implements ChatReadMarkerRepository 
 
   async saveChatReadMarker(marker: ChatReadMarker): Promise<void> {
     const { matchId, seatNumber, lastReadNumber } = marker;
-    await this.prisma.chatReadMarker.upsert({
+    await this.prisma.db().chatReadMarker.upsert({
       where: { matchId_seatNumber: { matchId, seatNumber } },
       create: { id: marker.id.value, matchId, seatNumber, lastReadNumber },
       update: { lastReadNumber },
@@ -30,6 +30,6 @@ export class PrismaChatReadMarkerRepository implements ChatReadMarkerRepository 
   }
 
   async deleteChatReadMarkersByMatch(matchId: string): Promise<void> {
-    await this.prisma.chatReadMarker.deleteMany({ where: { matchId } });
+    await this.prisma.db().chatReadMarker.deleteMany({ where: { matchId } });
   }
 }

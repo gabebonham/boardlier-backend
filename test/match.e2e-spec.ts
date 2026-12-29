@@ -4,10 +4,10 @@ import { RoomsService } from '../src/modules/matches/application/services/rooms.
 import { PrismaService } from '../src/shared/infrastructure/database/prisma.service.js';
 import { TestApp, until, wait } from './support/app.js';
 
-describe('Partida', () => {
+describe.each([1, 2])('Partida com %i instância(s)', (count) => {
   let app: TestApp;
   beforeEach(async () => {
-    app = await TestApp.start();
+    app = await TestApp.start(count);
   });
   afterEach(() => app.stop());
 
@@ -153,7 +153,7 @@ describe('Partida', () => {
     const before = players.map((player) => player.view);
     await app.stop();
 
-    app = await TestApp.start();
+    app = await TestApp.start(count);
     for (const player of players) {
       player.moveTo(app);
       expect(await player.join(matchId)).toMatchObject({ ok: true });
@@ -203,22 +203,20 @@ describe('Partida', () => {
     await bia.join(matchId);
     expect(bia.view).toMatchObject({ mySeatNumber: 2, currentSeatNumber: 3 });
 
-    const rooms = app.nest.get(RoomsService, { strict: false });
-    const later = (seconds: number) => new Date(Date.now() + seconds * 1000);
     // A-021: sair da partida não tira o cargo.
     await ana.act('exit');
-    await rooms.transferAbsentHost(later(600));
+    await app.advance(150);
     expect(presence(caio)?.hostSeatNumber).toBe(1);
 
     ana.leave();
     await until(() => presence(caio)?.connectedSeatNumbers.length === 2);
-    await rooms.transferAbsentHost(later(110));
+    await app.advance(110);
     expect(presence(caio)?.hostSeatNumber).toBe(1);
-    await rooms.transferAbsentHost(later(125));
+    await app.advance(130);
     await until(() => presence(caio)?.hostSeatNumber === 2);
     // A-010: quem volta não recupera o cargo.
     await ana.join(matchId);
-    expect(presence(ana)?.hostSeatNumber).toBe(2);
+    await until(() => presence(ana)?.hostSeatNumber === 2);
   });
 
   it('anfitrião que saiu ainda remove; em FIRST_OUT o removido vence', async () => {

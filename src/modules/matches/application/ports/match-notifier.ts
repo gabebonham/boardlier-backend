@@ -10,8 +10,9 @@ export const MATCH_NOTIFIER = Symbol('MATCH_NOTIFIER');
 export interface MatchNotifier {
   /** Prende a conexão ao assento. Devolve `false` se ela já caiu. */
   attach(connectionId: string, seat: SeatRef): boolean;
-  /** Estado de partida só sai por aqui, e só como `MatchView`. */
+  /** Só para as conexões desta instância: cada uma monta as próprias visões. */
   sendView(view: MatchView): void;
-  sendDrag(matchId: string, drag: PieceDragged): void;
+  /** `isShared`: há jogadores em outras instâncias. */
+  sendDrag(matchId: string, drag: PieceDragged, isShared: boolean): void;
   sendPresence(matchId: string, presence: MatchPresenceOutput): void;
 }

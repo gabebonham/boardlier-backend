@@ -8,7 +8,6 @@ import {
   SendChatStateHandler,
 } from './application/event-handlers/match-events.handlers.js';
 import { CHAT_NOTIFIER } from './application/ports/chat-notifier.js';
-import { ChatThrottle } from './application/services/chat-throttle.js';
 import { ChatService } from './application/services/chat.service.js';
 import { CHAT_MESSAGE_REPOSITORY } from './domain/repositories/chat-message.repository.js';
 import { CHAT_READ_MARKER_REPOSITORY } from './domain/repositories/chat-read-marker.repository.js';
@@ -21,7 +20,6 @@ import { SocketChatNotifier } from './presentation/ws/socket-chat-notifier.js';
   imports: [CqrsModule, DatabaseModule, RealtimeModule, MatchesModule],
   providers: [
     ChatService,
-    ChatThrottle,
     ChatGateway,
     SendChatStateHandler,
     DeleteChatHandler,

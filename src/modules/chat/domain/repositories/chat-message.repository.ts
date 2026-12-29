@@ -30,6 +30,8 @@ export interface ChatMessageRepository {
     author: ChatReader,
     cid: string,
   ): Promise<ChatMessage | null>;
+  findChatMessageByNumber(number: number): Promise<ChatMessage | null>;
+  countSentSince(author: ChatReader, since: Date): Promise<number>;
   findLastNumber(reader: ChatReader): Promise<number>;
   countUnread(reader: ChatReader, lastReadNumber: number): Promise<number>;
   addChatMessage(message: NewChatMessage): Promise<ChatMessage>;

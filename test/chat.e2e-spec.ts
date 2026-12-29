@@ -5,10 +5,10 @@ import type {
 } from '../src/modules/chat/application/dtos/chat.dto.js';
 import { TestApp, until, wait, type Player } from './support/app.js';
 
-describe('Chat', () => {
+describe.each([1, 2])('Chat com %i instância(s)', (count) => {
   let app: TestApp;
   beforeAll(async () => {
-    app = await TestApp.start();
+    app = await TestApp.start(count);
   });
   afterAll(() => app.stop());
 

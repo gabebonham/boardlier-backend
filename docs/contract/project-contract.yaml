@@ -1,6 +1,6 @@
 # Campos aceitam min e max: valor em números, tamanho em textos e quantidade em listas.
 # A seção "realtime" é uma extensão do formato padrão (ver A-018).
-contract_version: 1
+contract_version: 2
 status: approved
 
 project:
@@ -666,7 +666,7 @@ non_functional:
   - { id: NF-002, text: "Todo pedido, no REST e no socket, é validado por esquema, com limite de tamanho e de frequência." }
   - { id: NF-003, text: "Textos de outros jogadores são sempre escapados na tela." }
   - { id: NF-004, text: "Logs não registram mão, monte, mensagem privada nem token." }
-  - { id: NF-005, text: "Uma instância, sem Redis. A hospedagem precisa manter conexões abertas." }
+  - { id: NF-005, text: "O servidor pode ter várias instâncias, ligadas por Redis e PostgreSQL. Nada privado passa pelo Redis nem fica nele. Sem Redis, funciona com uma instância só." }
   - { id: NF-006, text: "O servidor expõe uma verificação de saúde." }
   - { id: NF-007, text: "O app avisa quando a conexão cai e quando uma jogada é recusada." }
   - { id: NF-008, text: "Teste de vazamento: em partidas aleatórias, nada do que é enviado traz carta, dado ou mensagem privada que o assento não pode ver." }
@@ -705,6 +705,8 @@ assumptions:
   - { id: A-019, text: "Cada sala tem uma partida só. Para jogar de novo, cria-se outra sala (decisão da Q-005)." }
   - { id: A-020, text: "Em FIRST_OUT_LOSES, a primeira saída encerra a partida, preenche loserSeatNumber e deixa winnerSeatNumber vazio: todos os outros vencem. O app precisa oferecer essa opção e mostrar o perdedor." }
   - { id: A-021, text: "O anfitrião que sai da partida continua no cargo enquanto estiver conectado. Só a ausência de 2 minutos transfere o cargo." }
+  - { id: A-022, text: "Hospedagem: API na Vercel, na região de São Paulo, com PostgreSQL no Neon e Redis externo (decisão da Q-010). A Vercel encerra cada conexão quando a função atinge a duração máxima (5 minutos no plano Hobby), então o app reconecta sozinho e envia match:join de novo. Ele usa só o transporte websocket." }
+  - { id: A-023, text: "Quem cai sem se despedir continua como conectado por 5 segundos, para a reconexão não piscar na tela dos outros." }
 
 open_questions:
   # Q-001 a Q-005 foram respondidas em 28/12/2026. Ver A-015 a A-019.
@@ -712,6 +714,7 @@ open_questions:
   - { id: Q-007, question: "Um jogador pode mudar o dado privado de outro? Proposta: não, só o público.", impact: "BR-022.", blocking: false }
   - { id: Q-008, question: "Como a sala de espera descobre quem entrou e que a partida começou? O plano não tem evento para isso. Proposta: o app consulta getRoomByCode a cada 3 segundos.", impact: "Intervalo de consulta e limite de frequência dessa rota.", blocking: false }
   - { id: Q-009, question: "O que fazer com um jogo que usa imagem ao criar uma sala? Proposta: o app avisa e não cria.", impact: "Aviso na criação da sala. O tabuleiro por imagem é o padrão do app atual, então isso afeta muitos jogos.", blocking: false }
-  - { id: Q-010, question: "Onde o servidor vai ficar hospedado?", impact: "Só a publicação. Função serverless comum não serve.", blocking: false }
+  # Q-010 foi respondida em 28/12/2026. Ver A-022.
 
-changelog: []
+changelog:
+  - { version: 2, date: "2026-12-28", changes: ["NF-005: várias instâncias com Redis, no lugar de uma sem Redis.", "A-022: hospedagem na Vercel, com Neon e Redis externo.", "A-023: 5 segundos de tolerância na queda de conexão."] }

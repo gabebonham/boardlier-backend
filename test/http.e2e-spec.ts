@@ -184,6 +184,15 @@ describe('REST', () => {
     ).toMatchObject({ mySeatNumber: 2, matchId: expect.any(String) as string });
   });
 
+  it('manutenção só aceita o segredo do cron', async () => {
+    const run = (token?: string) =>
+      app.call('get', '/internal/maintenance', token);
+    const ana = await app.guest('Ana');
+    expect((await run()).statusCode).toBe(401);
+    expect((await run(ana.token)).statusCode).toBe(401);
+    expect((await run('cron-so-para-testes')).statusCode).toBe(200);
+  });
+
   it('NF-001: bloqueia o IP depois de 20 códigos errados', async () => {
     const ana = await app.guest('Ana');
     const statuses: number[] = [];

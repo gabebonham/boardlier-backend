@@ -22,6 +22,8 @@ import type { MatchNotifier } from '../ports/match-notifier.js';
 import { LiveMatches, type LiveMatch } from './live-matches.js';
 import { MatchPresence } from './match-presence.js';
 
+const RECONNECT_GRACE_MS = 5_000;
+
 @Injectable()
 export class MatchesService {
   constructor(
@@ -38,28 +40,15 @@ export class MatchesService {
     connectionId: string,
     user: AuthenticatedUser,
   ): Promise<JoinMatchOutput> {
-    return this.live.runInMatch(matchId, async (live) => {
-      const { match, room } = live;
+    return this.live.runInMatch(matchId, (live, afterCommit) => {
+      const { room } = live;
       const seat = room.seatOf(user.id);
       if (!seat) throw new NotInMatchError();
-
-      const now = new Date();
-      const previousMatchId = this.presence.matchOf(connectionId);
-      if (
-        this.notifier.attach(connectionId, { matchId, seatNumber: seat.number })
-      ) {
-        if (previousMatchId && previousMatchId !== matchId) {
-          this.leaveMatch(connectionId);
-        }
-        this.presence.connect(connectionId, matchId, seat.number, now);
-        this.notifier.sendView(match.viewFor(seat.number, room.game, now));
-        this.live.sendPresence(live);
-        match.registerJoin(seat.number, now);
-        await this.publishEvents(live);
-      } else {
-        this.live.forgetIfEmpty(matchId);
-      }
-      return { seatNumber: seat.number, game: room.game };
+      afterCommit(() => this.enterSeat(live, connectionId, seat.number));
+      return Promise.resolve({
+        seatNumber: seat.number,
+        game: room.game,
+      });
     });
   }
 
@@ -67,16 +56,22 @@ export class MatchesService {
     { cid, type, data }: MatchActionInput,
     seat: SeatRef | null,
   ): Promise<ActionOutput> {
-    return this.commit(cid, seat, ({ match, room }, seatNumber, now) =>
-      match.submitAction(type, data, cid, {
-        game: room.game,
-        seatNumber,
-        hostSeatNumber: room.hostSeatNumber,
-        connectedSeats: this.presence.connectedSeats(match.id.value),
-        now,
-        random: this.random,
-      }),
-    );
+    return this.commit(cid, seat, async ({ match, room }, seatNumber, now) => {
+      // Só passar a vez de outro depende de quem está conectado.
+      const needsPresence = type === 'pass' && data.targetSeatNumber != null;
+      const connectedSeats = needsPresence
+        ? await this.presence.connectedSeats(match.id.value, now)
+        : new Set<number>();
+      return () =>
+        match.submitAction(type, data, cid, {
+          game: room.game,
+          seatNumber,
+          hostSeatNumber: room.hostSeatNumber,
+          connectedSeats,
+          now,
+          random: this.random,
+        });
+    });
   }
 
   undoAction(
@@ -84,7 +79,7 @@ export class MatchesService {
     seat: SeatRef | null,
   ): Promise<ActionOutput> {
     return this.commit(cid, seat, ({ match }, seatNumber, now) =>
-      match.undo(seatNumber, cid, now),
+      Promise.resolve(() => match.undo(seatNumber, cid, now)),
     );
   }
 
@@ -99,29 +94,76 @@ export class MatchesService {
       if (error instanceof DomainError) return;
       throw error;
     }
-    this.notifier.sendDrag(matchId, { seatNumber, pieceId, x, y });
+    this.notifier.sendDrag(
+      matchId,
+      { seatNumber, pieceId, x, y },
+      this.presence.mayHaveOtherInstances(matchId),
+    );
   }
 
-  leaveMatch(connectionId: string): void {
-    const matchId = this.presence.disconnect(connectionId, new Date());
-    const live = matchId && this.live.peek(matchId);
-    if (!live) return;
-    this.live.sendPresence(live);
-    // Na fila, para não descartar a partida no meio de uma jogada.
-    void this.live.runInRoom(live.room.id.value, () => {
+  /**
+   * Quem saiu por vontade própria some na hora. Quem caiu tem alguns segundos
+   * para voltar: na Vercel, toda conexão é encerrada de tempos em tempos.
+   */
+  async leaveMatch(connectionId: string, isOnPurpose: boolean): Promise<void> {
+    const graceMs = isOnPurpose ? 0 : RECONNECT_GRACE_MS;
+    const matchId = await this.presence.disconnect(
+      connectionId,
+      graceMs,
+      new Date(),
+    );
+    if (!matchId) return;
+    if (isOnPurpose) {
+      await this.live.sendPresence(matchId);
+      return;
+    }
+    // Se esta instância morrer antes, o batimento das outras avisa.
+    setTimeout(() => {
+      this.live.sendPresence(matchId).catch(() => undefined);
+    }, graceMs + 100).unref();
+  }
+
+  /** Batimento: renova a presença e recupera aviso perdido entre instâncias. */
+  async syncLocalMatches(now: Date): Promise<void> {
+    await this.presence.renew(now);
+    for (const matchId of this.presence.localMatchIds()) {
+      try {
+        await this.live.refresh(matchId);
+        await this.live.sendPresence(matchId, true);
+      } catch (error) {
+        // Sala vencida com alguém conectado: não pode parar as outras.
+        if (!(error instanceof DomainError)) throw error;
+      }
+    }
+  }
+
+  /** API do módulo, usada por `chat`. Sempre a situação gravada no banco. */
+  async getMatchChatContext(matchId: string): Promise<MatchChatContext> {
+    const { match, room } = await this.live.load(matchId);
+    this.live.forgetIfEmpty(matchId);
+    return this.toChatContext({ match, room });
+  }
+
+  private async enterSeat(
+    { match, room }: LiveMatch,
+    connectionId: string,
+    seatNumber: number,
+  ): Promise<void> {
+    const matchId = match.id.value;
+    const now = new Date();
+    const previousMatchId = this.presence.matchOf(connectionId);
+    if (!this.notifier.attach(connectionId, { matchId, seatNumber })) {
       this.live.forgetIfEmpty(matchId);
-      return Promise.resolve();
-    });
-  }
-
-  /** API do módulo, usada por `chat`. */
-  getMatchChatContext(matchId: string): Promise<MatchChatContext> {
-    const cached = this.live.peek(matchId);
-    return cached
-      ? Promise.resolve(this.toChatContext(cached))
-      : this.live.runInMatch(matchId, (live) =>
-          Promise.resolve(this.toChatContext(live)),
-        );
+      return;
+    }
+    if (previousMatchId && previousMatchId !== matchId) {
+      await this.leaveMatch(connectionId, true);
+    }
+    await this.presence.connect({ connectionId, matchId, seatNumber }, now);
+    this.notifier.sendView(match.viewFor(seatNumber, room.game, now));
+    await this.live.sendPresence(matchId);
+    match.registerJoin(seatNumber, now);
+    await this.events.publishAll(match.pullDomainEvents());
   }
 
   private toChatContext({ match, room }: LiveMatch): MatchChatContext {
@@ -140,10 +182,14 @@ export class MatchesService {
   private commit(
     cid: string,
     seat: SeatRef | null,
-    mutate: (live: LiveMatch, seatNumber: number, now: Date) => void,
+    prepare: (
+      live: LiveMatch,
+      seatNumber: number,
+      now: Date,
+    ) => Promise<() => void>,
   ): Promise<ActionOutput> {
     if (!seat) return Promise.reject(new NotInMatchError());
-    return this.live.runInMatch(seat.matchId, async (live) => {
+    return this.live.runInMatch(seat.matchId, async (live, afterCommit) => {
       const { match } = live;
       const done =
         match.findEventByCid(cid) ??
@@ -153,14 +199,9 @@ export class MatchesService {
       if (done) return { seq: done.seq };
 
       const now = new Date();
-      await this.live.change(live, now, () =>
-        mutate(live, seat.seatNumber, now),
-      );
+      const mutate = await prepare(live, seat.seatNumber, now);
+      await this.live.change(live, now, mutate, afterCommit);
       return { seq: match.seq };
     });
-  }
-
-  private async publishEvents({ match }: LiveMatch): Promise<void> {
-    await this.events.publishAll(match.pullDomainEvents());
   }
 }

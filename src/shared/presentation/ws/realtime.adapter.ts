@@ -26,7 +26,14 @@ export class RealtimeAdapter extends IoAdapter {
   ): RealtimeIoServer {
     const server = super.createIOServer(port, {
       ...options,
+      // A Vercel só aceita WebSocket, sem o polling que vem por padrão.
+      transports: ['websocket'],
+      allowUpgrades: false,
+      serveClient: false,
       cors: { origin: this.allowedOrigins },
+      // O CORS não vale para WebSocket: quem barra a origem é esta função.
+      allowRequest: (request, callback) =>
+        callback(null, this.isAllowed(request.headers.origin)),
       maxHttpBufferSize: MAX_MESSAGE_BYTES,
     } as ServerOptions) as RealtimeIoServer;
     const jwt = this.app.get(JwtService, { strict: false });
@@ -39,6 +46,11 @@ export class RealtimeAdapter extends IoAdapter {
     });
     this.app.get(RealtimeServer, { strict: false }).bind(server);
     return server;
+  }
+
+  /** App nativo não manda `Origin`. Navegador e WebView mandam. */
+  private isAllowed(origin: string | undefined): boolean {
+    return origin === undefined || this.allowedOrigins.includes(origin);
   }
 
   private async authenticate(

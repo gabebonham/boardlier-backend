@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -33,6 +34,7 @@ const seatOf = ({ data }: RealtimeSocket): SeatRef | null =>
 
 @WebSocketGateway()
 export class MatchGateway implements OnGatewayDisconnect<RealtimeSocket> {
+  private readonly logger = new Logger(MatchGateway.name);
   private readonly dragLimiters = new WeakMap<RealtimeSocket, RateLimiter>();
 
   constructor(
@@ -81,8 +83,17 @@ export class MatchGateway implements OnGatewayDisconnect<RealtimeSocket> {
     if (input) this.matches.dragPiece(input, seatOf(socket));
   }
 
-  handleDisconnect(socket: RealtimeSocket): void {
-    this.matches.leaveMatch(socket.id);
+  async handleDisconnect(
+    socket: RealtimeSocket,
+    reason?: string,
+  ): Promise<void> {
+    try {
+      const isOnPurpose = reason === 'client namespace disconnect';
+      await this.matches.leaveMatch(socket.id, isOnPurpose);
+    } catch (error) {
+      // Aqui não há a quem responder. O batimento corrige a presença.
+      this.logger.warn(error instanceof Error ? error.message : error);
+    }
   }
 
   private dragLimiterOf(socket: RealtimeSocket): RateLimiter {

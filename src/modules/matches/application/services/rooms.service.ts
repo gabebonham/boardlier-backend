@@ -1,6 +1,8 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
+import type { AfterCommit } from '../../../../shared/application/exclusive-runner.js';
 import type { AuthenticatedUser } from '../../../../shared/application/authenticated-user.js';
+import { DomainError } from '../../../../shared/domain/domain-error.js';
 import { GuestsService } from '../../../identity/index.js';
 import { Match } from '../../domain/entities/match.js';
 import { Room } from '../../domain/entities/room.js';
@@ -100,7 +102,7 @@ export class RoomsService {
     seatNumber: number,
     user: AuthenticatedUser,
   ): Promise<void> {
-    return this.withRoom(code, async (room) => {
+    return this.withRoom(code, async (room, afterCommit) => {
       room.assertCanRemove(user.id, seatNumber);
       const now = new Date();
       if (!room.matchId) {
@@ -109,25 +111,24 @@ export class RoomsService {
         return;
       }
       const live = await this.live.load(room.matchId);
-      await this.live.change(live, now, () =>
-        live.match.removePlayer(seatNumber, room.game, now),
+      await this.live.change(
+        live,
+        now,
+        () => live.match.removePlayer(seatNumber, room.game, now),
+        afterCommit,
       );
-      this.live.forgetIfEmpty(room.matchId);
+      afterCommit(() => this.live.forgetIfEmpty(live.match.id.value));
     });
   }
 
   /** Job: anfitrião ausente há 2 minutos perde o cargo. */
   async transferAbsentHost(now: Date): Promise<void> {
-    for (const matchId of this.presence.activeMatchIds()) {
-      const cached = this.live.peek(matchId);
-      if (!cached || !this.isHostAbsent(matchId, cached.room, now)) continue;
-      await this.live.runInMatch(matchId, async (live) => {
-        if (!this.isHostAbsent(matchId, live.room, now)) return;
-        const connected = this.presence.connectedSeats(matchId);
-        if (!live.room.transferHost(connected)) return;
-        await this.live.saveRoom(live);
-        this.live.sendPresence(live);
-      });
+    for (const matchId of this.presence.localMatchIds()) {
+      try {
+        await this.transferHostOf(matchId, now);
+      } catch (error) {
+        if (!(error instanceof DomainError)) throw error;
+      }
     }
   }
 
@@ -143,19 +144,38 @@ export class RoomsService {
     }
   }
 
+  private async transferHostOf(matchId: string, now: Date): Promise<void> {
+    const { room } = await this.live.load(matchId);
+    if (!(await this.isHostAbsent(matchId, room, now))) return;
+    await this.live.runInMatch(matchId, async (live, afterCommit) => {
+      // Outra instância pode ter feito a troca enquanto esta esperava.
+      if (!(await this.isHostAbsent(matchId, live.room, now))) return;
+      const connected = await this.presence.connectedSeats(matchId, now);
+      if (!live.room.transferHost(connected)) return;
+      await this.live.saveRoom(live);
+      afterCommit(() => this.live.sendPresence(matchId));
+    });
+  }
+
   private expireRoom(roomId: string, now: Date): Promise<void> {
-    return this.live.runInRoom(roomId, async () => {
-      // Pode ter havido atividade enquanto esperava a vez na fila.
+    return this.live.runInRoom(roomId, async (afterCommit) => {
+      // Pode ter havido atividade enquanto esperava a trava.
       const room = await this.rooms.findRoomById(roomId);
       if (!room?.isExpired(now)) return;
       room.expire(now);
       await this.rooms.deleteRoom(roomId);
-      if (room.matchId) this.live.forget(room.matchId);
-      await this.events.publishAll(room.pullDomainEvents());
+      afterCommit(async () => {
+        if (room.matchId) this.live.forget(room.matchId);
+        await this.events.publishAll(room.pullDomainEvents());
+      });
     });
   }
 
-  private isHostAbsent(matchId: string, room: Room, now: Date): boolean {
+  private isHostAbsent(
+    matchId: string,
+    room: Room,
+    now: Date,
+  ): Promise<boolean> {
     return this.presence.isAbsentFor(
       matchId,
       room.hostSeatNumber,
@@ -166,11 +186,11 @@ export class RoomsService {
 
   private async withRoom<T>(
     code: string,
-    task: (room: Room) => Promise<T>,
+    task: (room: Room, afterCommit: AfterCommit) => Promise<T>,
   ): Promise<T> {
     const { id } = await this.findRoom(code);
-    return this.live.runInRoom(id.value, async () =>
-      task(await this.findRoom(code)),
+    return this.live.runInRoom(id.value, async (afterCommit) =>
+      task(await this.findRoom(code), afterCommit),
     );
   }
 

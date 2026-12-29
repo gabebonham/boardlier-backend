@@ -9,7 +9,7 @@ export class PrismaGuestRepository implements GuestRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   async findGuestById(id: string): Promise<Guest | null> {
-    const row = await this.prisma.guest.findUnique({ where: { id } });
+    const row = await this.prisma.db().guest.findUnique({ where: { id } });
     return (
       row &&
       Guest.restore(
@@ -20,7 +20,7 @@ export class PrismaGuestRepository implements GuestRepository {
   }
 
   async addGuest(guest: Guest): Promise<void> {
-    await this.prisma.guest.create({
+    await this.prisma.db().guest.create({
       data: {
         id: guest.id.value,
         name: guest.name,

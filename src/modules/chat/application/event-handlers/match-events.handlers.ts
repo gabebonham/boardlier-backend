@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { EventsHandler } from '@nestjs/cqrs';
 import type { IEventHandler } from '@nestjs/cqrs';
+import { keepAlive } from '../../../../shared/application/keep-alive.js';
 import {
   PlayerJoinedMatchEvent,
   RoomExpiredEvent,
@@ -11,6 +12,7 @@ const logger = new Logger('ChatEventHandlers');
 
 /** Uma falha no chat não pode derrubar quem publicou o evento. */
 async function logFailure(work: Promise<void>): Promise<void> {
+  keepAlive(work);
   try {
     await work;
   } catch (error) {

@@ -2,8 +2,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import pg from 'pg';
 
 /**
- * Usa o banco de TEST_DATABASE_URL, se houver. Senão, sobe um Postgres com
- * Testcontainers. O banco de teste é apagado e recriado.
+ * Usa TEST_DATABASE_URL e TEST_REDIS_URL, se houver. Senão, sobe Postgres e
+ * Redis com Testcontainers. O banco de teste é apagado e recriado.
  */
 export default async function globalSetup() {
   let url = process.env.TEST_DATABASE_URL;
@@ -29,4 +29,11 @@ export default async function globalSetup() {
   }
   await client.end();
   process.env.DATABASE_URL = url;
+
+  if (!process.env.TEST_REDIS_URL) {
+    const { RedisContainer } = await import('@testcontainers/redis');
+    const redis = await new RedisContainer('redis:7-alpine').start();
+    globalThis.__REDIS__ = redis;
+    process.env.TEST_REDIS_URL = redis.getConnectionUrl();
+  }
 }

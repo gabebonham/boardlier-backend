@@ -1,6 +1,6 @@
 # Arquitetura do boardlier-backend
 
-Servidor de salas, partidas e chat do Boardlier. NestJS 12, Prisma 7, PostgreSQL 16 e Socket.IO, em DDD e monólito modular.
+Servidor de salas, partidas e chat do Boardlier. NestJS 12, Prisma 7, PostgreSQL 16, Redis e Socket.IO, em DDD e monólito modular. Roda na Vercel, com várias instâncias, ou em um servidor só, sem Redis.
 
 O contrato é a fonte da verdade: `docs/contract/project-contract.yaml`.
 
@@ -20,11 +20,30 @@ npm run prisma:deploy
 npm run start:dev
 ```
 
+### Vercel, Neon e Redis
+
+`vercel.json` já define a região (São Paulo), o build e o cron. O build de produção roda `prisma migrate deploy` antes de publicar; o de preview não mexe nas tabelas.
+
+| Variável | Valor |
+|---|---|
+| `DATABASE_URL` | Neon, com pooler. A integração preenche |
+| `DATABASE_URL_UNPOOLED` | Neon, direta. Só as migrations usam. A integração preenche |
+| `REDIS_URL` | Endereço TCP com TLS (`rediss://`). API REST não serve |
+| `JWT_SECRET` | Pelo menos 32 caracteres |
+| `JWT_EXPIRES_IN`, `JWT_ISSUER`, `JWT_AUDIENCE` | `30d`, `boardlier`, `boardlier-app` |
+| `CRON_SECRET` | Texto aleatório. A Vercel o envia no cron |
+| `CORS_ORIGINS` | Origem do APK. Vale também para o socket |
+
+- Falta de `REDIS_URL`, `CRON_SECRET` ou `CORS_ORIGINS`, ou `JWT_SECRET` curto, impede a API de subir.
+- `TRUST_PROXY` não é usado na Vercel: o IP vem de `x-vercel-forwarded-for`.
+- O Swagger (`/docs`) só existe fora da Vercel.
+- **Preview e produção não podem dividir banco nem Redis.**
+
 | Comando | O que faz |
 |---|---|
 | `npm run lint` | ESLint, com as fronteiras entre camadas e módulos |
 | `npm test` | Domínio e utilitários, sem banco |
-| `npm run test:e2e` | REST e socket com Postgres real. Usa Testcontainers ou `TEST_DATABASE_URL`, que precisa terminar em `_test`: **o banco é apagado** |
+| `npm run test:e2e` | REST e socket com Postgres real. Usa Testcontainers ou `TEST_DATABASE_URL` e `TEST_REDIS_URL`. O nome do banco precisa terminar em `_test`: **ele é apagado** |
 
 ## 1. Mapa
 
@@ -65,10 +84,11 @@ Também há `GET /api/health`, que confere o banco (NF-006).
 
 ### Jobs
 
-| Job | Verificação | O que faz |
+| Job | Quando | O que faz |
 |---|---|---|
-| `transferAbsentHost` | A cada 5 s | Anfitrião desconectado há 2 minutos: o próximo assento conectado assume |
-| `expireIdleRooms` | A cada hora | Apaga salas sem atividade há 7 dias |
+| `heartbeat` | A cada 10 s, em toda instância | Renova a presença e reenvia visão ou presença que não chegou |
+| `transferAbsentHost` | Junto com o `heartbeat` | Anfitrião desconectado há 2 minutos: o próximo assento conectado assume |
+| `expireIdleRooms` | Cron diário na Vercel, ou a cada hora fora dela | Apaga salas sem atividade há 7 dias |
 
 ### Regras
 
@@ -100,7 +120,7 @@ Também há `GET /api/health`, que confere o banco (NF-006).
 | BR-024 | matches | `NotCooperative` | `match-engine.ts` | Só jogo cooperativo aceita registrar vitória ou derrota do grupo. |
 | BR-025 | matches | `PrivateOff` | `match-engine.ts` | Mensagem para um só jogador exige que o jogo permita mensagens privadas. |
 | BR-026 | chat | `ChatOff` | `chat.service.ts` | O chat auxiliar só existe se estiver ligado no jogo e a comunicação não for o instrumento principal. |
-| BR-027 | chat | `TooFast` | `chat-throttle.ts` | Cada jogador envia até 5 mensagens a cada 5 segundos. |
+| BR-027 | chat | `TooFast` | `chat.service.ts` | Cada jogador envia até 5 mensagens a cada 5 segundos. |
 
 ## 2. Context map
 
@@ -115,13 +135,30 @@ Também há `GET /api/health`, que confere o banco (NF-006).
 ### Caminho de uma jogada
 
 1. `MatchGateway` recebe `match:action`. `WsHandler` limita a frequência e valida.
-2. `LiveMatches` põe o pedido na fila da sala. Um por vez, mesmo em jogo sem turnos.
-3. Se o `cid` já foi processado, devolve o mesmo `seq`.
-4. `Match.submitAction` chama `match-engine.ts`, que confere as regras e aplica a ação numa cópia do estado.
-5. `PrismaMatchRepository.updateMatch` grava jogada e estado na mesma transação.
-6. Cada assento conectado recebe a própria `MatchView`.
+2. `LiveMatches` abre uma transação e pega a trava da sala no Postgres. Uma jogada por vez, em todas as instâncias.
+3. Confere se a cópia em memória tem o `seq` do banco. Se não, lê de novo.
+4. Se o `cid` já foi processado, devolve o mesmo `seq`.
+5. `Match.submitAction` chama `match-engine.ts`, que confere as regras e aplica a ação numa cópia do estado.
+6. `PrismaMatchRepository.updateMatch` grava jogada e estado.
+7. **Depois de confirmada a transação**, esta instância envia as visões dos seus jogadores e avisa as outras.
 
 Se a gravação falha, a cópia em memória é descartada e nada é enviado.
+
+### Várias instâncias
+
+| Peça | Onde | O que faz |
+|---|---|---|
+| Trava | `prisma-exclusive-runner.ts` | `pg_advisory_xact_lock` por sala e por chat. Dura só a transação, por isso funciona com o pooler do Neon |
+| `afterCommit` | `ExclusiveRunner` | Envios e eventos só saem depois de gravar. **Nunca envie nada dentro da tarefa** |
+| Avisos | `redis-cluster-bus.ts` | "A partida X mudou", "a mensagem N foi gravada", presença e arraste |
+| Presença | `redis-presence-store.ts` | Cada conexão vence em 30 s se não for renovada |
+| Limites por IP | `redis-shared-counter.ts` | Criar convidado e errar código de sala |
+
+- **Nada privado passa pelo Redis.** Cada instância recebe só o id, lê o banco e monta as visões dos seus jogadores.
+- **Aviso pode se perder.** O `heartbeat` compara com o banco e corrige em até 10 s.
+- **Redis fora do ar:** a jogada continua valendo. Quem está em outra instância a recebe no próximo `heartbeat`.
+- **Repositório usa `prisma.db()`**, nunca `prisma` direto, para entrar na transação da trava.
+- Não aninhe `runExclusive`.
 
 ### Privacidade
 
@@ -138,6 +175,8 @@ Se a gravação falha, a cópia em memória é descartada e nada é enviado.
 - `code` é o erro da regra, ou `InvalidPayload`, `InternalError` e `TooFast`.
 - **`match:view` pode chegar antes da confirmação de `match:join`**, que traz a cópia do jogo. O app deve guardar a visão e desenhar quando tiver os dois.
 - O `seq` da visão nunca diminui. Visão com `seq` menor que a atual pode ser ignorada.
+- **Transporte:** `transports: ['websocket']`. O servidor não aceita polling.
+- **A conexão cai de tempos em tempos na Vercel** (até 5 minutos no plano Hobby). O socket.io volta sozinho, e o app envia `match:join` a cada `connect`. Os outros não veem a queda se ela durar menos de 5 s.
 - Ao reconectar, envie `match:join` de novo. Reenvie a jogada sem resposta com o **mesmo** `cid`.
 - `x` e `y` são números de 0 a 100.
 - Em `FIRST_OUT_LOSES`, vem `loserSeatNumber` e `winnerSeatNumber` fica vazio: os outros venceram.
@@ -151,11 +190,11 @@ Se a gravação falha, a cópia em memória é descartada e nada é enviado.
 src/
 ├── main.ts, app.module.ts, app.setup.ts   # app.setup é usado também nos testes
 ├── shared/
-│   ├── application/      # authenticated-user, health-check
+│   ├── application/      # authenticated-user, health-check, cluster-bus, exclusive-runner...
 │   ├── domain/           # aggregate-root, entity, domain-error, pagination...
-│   ├── infrastructure/   # database/
+│   ├── infrastructure/   # database/ e redis/
 │   ├── presentation/     # auth/, http/ e ws/
-│   └── utils/            # generic-mapper, keyed-queue
+│   └── utils/            # generic-mapper, keyed-queue, window-counter
 ├── modules/<contexto>/
 │   ├── domain/           # entities, services, repositories (interfaces), events, errors
 │   ├── application/      # services, ports, dtos, mappers, event-handlers
@@ -232,9 +271,9 @@ Checklist:
 
 - **`x` e `y` são números**, e não texto como o agent prevê para `decimal`: o app calcula posição o tempo todo.
 - **`game`, `state` e `previousState` são JSONB.** `previousState` só existe quando a última jogada pode ser desfeita.
-- **Partidas com alguém conectado ficam em memória** e são gravadas a cada jogada.
+- **Partidas com alguém conectado ficam em memória**, mas só para não reler o estado: o `seq` é conferido no banco a cada jogada.
 - **Tamanhos que o contrato não define** (NF-002): chave 64, nome de carta ou peça 100, texto de carta 1.000, valor de dado 200; até 200 modelos de peça, 50 dados do jogador e 500 peças iniciais; pedido REST de 1 MB e de socket de 16 kB.
-- **Frequência:** REST com 600 pedidos por minuto por IP, 60 para criar convidado e 20 códigos de sala errados a cada 10 minutos. Socket com 20 eventos por segundo e rajada de 40; o excesso responde `TooFast`.
+- **Frequência:** REST com 600 pedidos por minuto por IP, 60 para criar convidado e 20 códigos de sala errados a cada 10 minutos. Socket com 20 eventos por segundo e rajada de 40; o excesso responde `TooFast`. O limite geral do REST conta por instância; os outros, no Redis. O do chat (BR-027) conta no banco.
 - **Limites próprios em vez de `@nestjs/throttler`:** a versão 6 é CommonJS e não funciona aqui.
 - **Peças iniciais acima da quantidade do modelo** são recusadas como `InvalidGameDefinition`.
 - **Dado numérico com texto** é recusado como `InvalidPayload`.
@@ -243,9 +282,9 @@ Checklist:
 ## 7. Pendências
 
 - **Q-009:** o app precisa avisar e não criar sala para jogo com imagem. O servidor não aceita imagem.
-- **Q-010:** hospedagem. Precisa manter conexões abertas, com uma instância só (NF-005).
+- **Primeiro deploy:** só ele confirma o socket, o cron, o IP e as migrations na Vercel.
 - **Tamanho do jogo:** 500 cartas com 99 cópias são 49.500 cartas gravadas a cada jogada. O contrato permite; um limite no total evitaria abuso.
 - **Peça livre e mensagem de jogada** não têm limite por partida.
 - **Convidados** nunca são apagados. O contrato não prevê.
 - **Queda no instante da expiração:** se o servidor cair entre apagar a sala e apagar o chat, as mensagens ficam sem dono no banco.
-- **Dependências:** `npm audit` aponta falhas em `effect` e `mysql2`, trazidas pelo comando `prisma` 7. O servidor não as usa.
+- **Dependências:** `npm audit` aponta falhas em `effect` e `mysql2`, trazidas pelo comando `prisma` 7, usado só no build e nas migrations. O servidor não as usa.

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
+import { Redis } from 'ioredis';
 import { io, type Socket } from 'socket.io-client';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module.js';
@@ -13,6 +14,8 @@ import type {
 } from '../../src/modules/matches/domain/entities/match-state.js';
 import type { MatchView } from '../../src/modules/matches/domain/services/match-view.js';
 import type { ApiResponse } from '../../src/shared/presentation/http/api-response.js';
+import { MatchesService } from '../../src/modules/matches/application/services/matches.service.js';
+import { RoomsService } from '../../src/modules/matches/application/services/rooms.service.js';
 import type { RoomOutput } from '../../src/modules/matches/application/dtos/room.dto.js';
 import { aGame } from './game.js';
 
@@ -30,20 +33,46 @@ export interface Ack {
 export const wait = (ms: number) =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function until(condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5_000;
+export async function until(
+  condition: () => boolean,
+  withinMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + withinMs;
   while (!condition()) {
     if (Date.now() > deadline) throw new Error('A condição não aconteceu');
     await wait(10);
   }
 }
 
+/** Os limites por IP ficam no Redis e valeriam de um teste para o outro. */
+async function clearRateLimits(): Promise<void> {
+  const redis = new Redis(process.env.TEST_REDIS_URL!);
+  const keys = await redis.keys('boardlier:rate:*');
+  if (keys.length > 0) await redis.del(keys);
+  redis.disconnect();
+}
+
 export class TestApp {
   private readonly players: Player[] = [];
+  private calls = 0;
+  private next = 0;
 
-  private constructor(readonly nest: NestExpressApplication) {}
+  private constructor(
+    /** Mais de uma: os jogadores se dividem entre elas. */
+    readonly instances: NestExpressApplication[],
+  ) {}
 
-  static async start(): Promise<TestApp> {
+  /** Com mais de uma instância, elas só se falam pelo Redis e pelo banco. */
+  static async start(count = 1): Promise<TestApp> {
+    if (count > 1) process.env.REDIS_URL = process.env.TEST_REDIS_URL;
+    else delete process.env.REDIS_URL;
+    await clearRateLimits();
+    const instances: NestExpressApplication[] = [];
+    for (let i = 0; i < count; i += 1) instances.push(await this.startOne());
+    return new TestApp(instances);
+  }
+
+  private static async startOne(): Promise<NestExpressApplication> {
     const module = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -53,11 +82,20 @@ export class TestApp {
     });
     setupApp(nest);
     await nest.listen(0);
-    return new TestApp(nest);
+    return nest;
+  }
+
+  get nest(): NestExpressApplication {
+    return this.instances[0];
   }
 
   get url(): string {
-    const { port } = this.nest.getHttpServer().address() as AddressInfo;
+    return this.urlOf(0);
+  }
+
+  urlOf(index: number): string {
+    const nest = this.instances[index % this.instances.length];
+    const { port } = nest.getHttpServer().address() as AddressInfo;
     return `http://localhost:${port}`;
   }
 
@@ -67,7 +105,8 @@ export class TestApp {
     token?: string,
     body?: object,
   ): Promise<ApiResponse<T>> {
-    const call = request(this.url)[method](`/api${path}`);
+    this.calls += 1;
+    const call = request(this.urlOf(this.calls))[method](`/api${path}`);
     if (token) call.set('Authorization', `Bearer ${token}`);
     const response = await call.send(body);
     expect(response.status).toBe((response.body as ApiResponse<T>).statusCode);
@@ -81,8 +120,9 @@ export class TestApp {
       undefined,
       { name },
     );
-    const player = new Player(this, data!.accessToken);
+    const player = new Player(this, data!.accessToken, this.next);
     this.players.push(player);
+    this.next += 1;
     return player;
   }
 
@@ -91,9 +131,12 @@ export class TestApp {
     count: number,
     overrides: Partial<GameDefinition> = {},
   ): Promise<{ players: Player[]; room: RoomOutput; matchId: string }> {
-    const players = await Promise.all(
-      Array.from({ length: count }, (_, i) => this.guest(`Jogador ${i + 1}`)),
-    );
+    // Um por vez: a ordem define em qual instância cada um conecta.
+    this.next = 0;
+    const players: Player[] = [];
+    for (let i = 1; i <= count; i += 1) {
+      players.push(await this.guest(`Jogador ${i}`));
+    }
     const [host, ...others] = players;
     const code = await host.createRoom(overrides);
     for (const player of others) {
@@ -109,11 +152,25 @@ export class TestApp {
     return { players, room: data!, matchId };
   }
 
+  /** Faz o tempo passar para o batimento, em passos menores que o vencimento. */
+  async advance(seconds: number): Promise<void> {
+    const start = Date.now();
+    for (let passed = 10; passed <= seconds; passed += 10) {
+      const now = new Date(start + passed * 1000);
+      for (const nest of this.instances) {
+        await nest.get(MatchesService, { strict: false }).syncLocalMatches(now);
+      }
+      for (const nest of this.instances) {
+        await nest.get(RoomsService, { strict: false }).transferAbsentHost(now);
+      }
+    }
+  }
+
   async stop(): Promise<void> {
     this.players.forEach((player) => player.leave());
     // Deixa terminar o que foi publicado sem espera, como o chat:state.
     await wait(100);
-    await this.nest.close();
+    await Promise.all(this.instances.map((nest) => nest.close()));
   }
 }
 
@@ -124,6 +181,7 @@ export class Player {
   constructor(
     private app: TestApp,
     readonly token: string,
+    private readonly index: number,
   ) {}
 
   /** Continua em outro servidor, com o mesmo token. */
@@ -145,7 +203,7 @@ export class Player {
   }
 
   async connect(): Promise<Socket> {
-    const socket = io(this.app.url, {
+    const socket = io(this.app.urlOf(this.index), {
       auth: { token: this.token },
       transports: ['websocket'],
       reconnection: false,

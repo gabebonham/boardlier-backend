@@ -14,7 +14,11 @@ export class SocketChatNotifier implements ChatNotifier {
   sendMessage(matchId: string, message: ChatMessageOutput): void {
     const { seatNumber, targetSeatNumber } = message;
     if (targetSeatNumber === null) {
-      this.realtime.toMatch(matchId, 'chat:message', message);
+      this.realtime.toLocalMatch({
+        matchId,
+        event: 'chat:message',
+        payload: message,
+      });
       return;
     }
     for (const seat of [seatNumber, targetSeatNumber]) {
