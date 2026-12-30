@@ -43,6 +43,8 @@ export interface CardDefinition {
   readonly text: string | null;
   readonly color: string;
   readonly quantity: number;
+  /** Quando há, a imagem ocupa a carta inteira. */
+  readonly imageKey: string | null;
 }
 
 export interface PieceDefinition {
@@ -53,6 +55,8 @@ export interface PieceDefinition {
   /** 0 = livre */
   readonly quantity: number;
   readonly sizePercent: number;
+  /** Quando há, aparece no lugar do modelo. */
+  readonly imageKey: string | null;
 }
 
 export interface PlayerFieldDefinition {
@@ -85,6 +89,10 @@ export interface GameDefinition {
   readonly allowsPrivateMessages: boolean;
   readonly boardColumns: number | null;
   readonly boardRows: number | null;
+  /** Quando há, aparece no lugar do quadriculado. */
+  readonly boardImageKey: string | null;
+  /** Altura dividida pela largura da imagem. */
+  readonly boardImageRatio: number | null;
   readonly diceCount: number | null;
   readonly diceSides: number | null;
   readonly timerSeconds: number | null;
@@ -101,6 +109,23 @@ export interface GameDefinition {
 }
 
 const MAX_DIFFERENT_CARDS = 500;
+const MAX_IMAGES = 200;
+
+/** Só dos instrumentos ligados, e uma vez cada: várias cartas podem dividir. */
+export function gameImageKeys(game: GameDefinition): string[] {
+  const keys = [
+    ...(game.mainInstrument === 'BOARD' ? [game.boardImageKey] : []),
+    ...(game.hasCards ? game.cards.map(({ imageKey }) => imageKey) : []),
+    ...(game.hasPieces ? game.pieces.map(({ imageKey }) => imageKey) : []),
+  ];
+  // Sala criada antes das imagens não tem estes campos.
+  return [...new Set(keys.filter((key) => key != null))];
+}
+
+const hasBoard = (game: GameDefinition): boolean =>
+  game.boardImageKey
+    ? Boolean(game.boardImageRatio)
+    : Boolean(game.boardColumns && game.boardRows);
 
 const hasRepeatedKey = (items: readonly { readonly key: string }[]): boolean =>
   new Set(items.map(({ key }) => key)).size !== items.length;
@@ -108,8 +133,8 @@ const hasRepeatedKey = (items: readonly { readonly key: string }[]): boolean =>
 function assertInstruments(game: GameDefinition): void {
   const missing: readonly [boolean, string][] = [
     [
-      game.mainInstrument === 'BOARD' && !(game.boardColumns && game.boardRows),
-      'Informe as colunas e as linhas do tabuleiro.',
+      game.mainInstrument === 'BOARD' && !hasBoard(game),
+      'Informe as colunas e as linhas do tabuleiro, ou a imagem dele.',
     ],
     [
       game.mainInstrument === 'CARDS' && !game.hasCards,
@@ -159,6 +184,11 @@ export function assertGameDefinition(game: GameDefinition): void {
   if (game.cards.length > MAX_DIFFERENT_CARDS) throw new TooManyCardsError();
   if ([game.cards, game.pieces, game.playerFields].some(hasRepeatedKey)) {
     throw new InvalidGameDefinitionError('Há chaves repetidas no jogo.');
+  }
+  if (gameImageKeys(game).length > MAX_IMAGES) {
+    throw new InvalidGameDefinitionError(
+      `Um jogo online tem no máximo ${MAX_IMAGES} imagens.`,
+    );
   }
   assertInstruments(game);
   assertStartingPieces(game);

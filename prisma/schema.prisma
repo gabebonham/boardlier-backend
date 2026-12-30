@@ -19,6 +19,12 @@ enum MatchStatus {
   FINISHED
 }
 
+enum ImageType {
+  PNG
+  JPEG
+  WEBP
+}
+
 enum ActionType {
   draw
   flip
@@ -65,6 +71,7 @@ model Room {
   expiresAt           DateTime   @map("expires_at")
   createdAt           DateTime   @map("created_at")
   seats               Seat[]
+  images              RoomImage[]
   match               Match?
 
   @@index([expiresAt])
@@ -81,6 +88,18 @@ model Seat {
   @@id([roomId, number])
   @@unique([roomId, guestId])
   @@map("seats")
+}
+
+/// Imagens do jogo que já chegaram. O arquivo fica no Vercel Blob.
+model RoomImage {
+  roomId    String    @map("room_id") @db.Uuid
+  key       String
+  type      ImageType
+  sizeBytes Int       @map("size_bytes")
+  room      Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@id([roomId, key])
+  @@map("room_images")
 }
 
 model Match {

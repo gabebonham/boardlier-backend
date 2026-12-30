@@ -1,6 +1,6 @@
 # Campos aceitam min e max: valor em números, tamanho em textos e quantidade em listas.
 # A seção "realtime" é uma extensão do formato padrão (ver A-018).
-contract_version: 2
+contract_version: 3
 status: approved
 
 project:
@@ -30,6 +30,7 @@ glossary:
   - { term: Peça, code: PieceInstance, meaning: "Peça colocada na mesa, a partir de um modelo (PieceDefinition)." }
   - { term: Dado do jogador, code: PlayerField, meaning: "Campo que cada jogador acompanha, como vida ou dinheiro. Público ou privado." }
   - { term: Ampulheta, code: timer, meaning: "Contagem de tempo da mesa, pelo relógio do servidor." }
+  - { term: Imagem da sala, code: RoomImage, meaning: "Arquivo do tabuleiro, de uma carta ou de uma peça. Fica no servidor só até a partida acabar." }
   - { term: Chat da partida, code: ChatMessage, meaning: "Conversa auxiliar. Não é jogada." }
 
 enums:
@@ -40,6 +41,7 @@ enums:
   WinCondition: [FIRST_OUT, LAST_STANDING, FIRST_OUT_LOSES]   # primeiro a sair vence | vence quem sobrar | primeiro a sair perde e a partida acaba
   LossCondition: [ANY_OUT, ALL_OUT]
   GroupResult: [WON, LOST]
+  ImageType: [PNG, JPEG, WEBP]
   PieceShape: [PAWN, DISC, CUBE, FLAG, HOUSE, MARKER, STAR, ROOK, KNIGHT, BISHOP, QUEEN, KING]
   ActionType: [draw, flip, play, disc, back, give, tpick, tdisc, tflip, tclear, dpick, mix, put, move, rot, rm, roll, time, pass, field, exit, msg, gfim]
 
@@ -81,6 +83,11 @@ bounded_contexts:
               - { name: number, type: integer, required: true, min: 1, max: 12 }
               - { name: guestId, type: uuid, required: true }
               - { name: name, type: string, required: true }
+          - name: RoomImage                # único por sala e chave. A chave vem da cópia do jogo
+            fields:
+              - { name: key, type: string, required: true }
+              - { name: type, type: "enum:ImageType", required: true }
+              - { name: sizeBytes, type: integer, required: true }
           - name: GameDefinition
             fields:
               - { name: name, type: string, required: true, min: 1, max: 50 }
@@ -95,6 +102,8 @@ bounded_contexts:
               - { name: allowsPrivateMessages, type: boolean, required: true }
               - { name: boardColumns, type: integer, required: false, min: 2, max: 30 }
               - { name: boardRows, type: integer, required: false, min: 2, max: 30 }
+              - { name: boardImageKey, type: string, required: false, min: 1, max: 64 }      # só letras, números, _ e -
+              - { name: boardImageRatio, type: decimal, required: false, min: 0.05, max: 20 } # altura / largura
               - { name: diceCount, type: integer, required: false, min: 1, max: 10 }
               - { name: diceSides, type: integer, required: false, min: 2, max: 100 }
               - { name: timerSeconds, type: integer, required: false, min: 10, max: 600 }
@@ -116,6 +125,7 @@ bounded_contexts:
               - { name: text, type: text, required: false }
               - { name: color, type: string, required: true }
               - { name: quantity, type: integer, required: true, min: 1, max: 99 }
+              - { name: imageKey, type: string, required: false, min: 1, max: 64 }
           - name: PieceDefinition          # quantity 0 = livre
             fields:
               - { name: key, type: string, required: true }
@@ -124,6 +134,7 @@ bounded_contexts:
               - { name: color, type: string, required: true }
               - { name: quantity, type: integer, required: true, min: 0, max: 99 }
               - { name: sizePercent, type: integer, required: true, min: 2, max: 30 }
+              - { name: imageKey, type: string, required: false, min: 1, max: 64 }
           - name: PlayerFieldDefinition
             fields:
               - { name: key, type: string, required: true }
@@ -140,20 +151,24 @@ bounded_contexts:
         value_objects: []
         transitions:
           - { from: null, to: WAITING, operation: createRoom, rules: [BR-009, BR-010, BR-011] }
-          - { from: WAITING, to: STARTED, operation: startRoom, rules: [BR-004, BR-005, BR-006] }
+          - { from: WAITING, to: STARTED, operation: startRoom, rules: [BR-004, BR-005, BR-006, BR-031] }
         events:
           - { name: RoomExpired, operation: expireIdleRooms, payload: [{ name: matchId, type: uuid, required: false }] }
         rules:
           - { id: BR-002, text: "A sala do código informado precisa existir.", error: RoomNotFound, kind: not-found }
           - { id: BR-003, text: "A sala não aceita mais pessoas que o máximo de jogadores do jogo.", error: RoomFull, kind: conflict }
-          - { id: BR-004, text: "Só dá para entrar numa sala, ou começá-la, enquanto ela está em espera. Quem já tem assento recebe o mesmo assento, mesmo depois do começo.", error: RoomAlreadyStarted, kind: conflict }
-          - { id: BR-005, text: "Só o anfitrião começa a partida e remove jogador.", error: HostOnly, kind: forbidden }
+          - { id: BR-004, text: "Só dá para entrar numa sala, enviar imagem ou começá-la enquanto ela está em espera. Quem já tem assento recebe o mesmo assento, mesmo depois do começo.", error: RoomAlreadyStarted, kind: conflict }
+          - { id: BR-005, text: "Só o anfitrião começa a partida, envia imagem e remove jogador.", error: HostOnly, kind: forbidden }
           - { id: BR-006, text: "A partida só começa com pelo menos o mínimo de jogadores do jogo.", error: NotEnoughPlayers, kind: rule }
           - { id: BR-007, text: "O assento informado precisa existir na sala.", error: SeatNotFound, kind: not-found }
           - { id: BR-008, text: "O anfitrião não pode remover a si mesmo.", error: HostCannotBeRemoved, kind: rule }
           - { id: BR-009, text: "O mínimo de jogadores não pode ser maior que o máximo.", error: InvalidPlayerRange, kind: validation }
           - { id: BR-010, text: "Um jogo tem no máximo 500 cartas diferentes.", error: TooManyCards, kind: validation }
-          - { id: BR-011, text: "A cópia do jogo precisa ser coerente: chaves sem repetição, peças iniciais que existem e as opções de cada instrumento ligado preenchidas (tabuleiro, dados, ampulheta, condição de vitória ou de derrota).", error: InvalidGameDefinition, kind: validation }
+          - { id: BR-011, text: "A cópia do jogo precisa ser coerente: chaves sem repetição, no máximo 200 imagens, peças iniciais que existem e as opções de cada instrumento ligado preenchidas (casas ou imagem do tabuleiro, dados, ampulheta, condição de vitória ou de derrota).", error: InvalidGameDefinition, kind: validation }
+          - { id: BR-028, text: "A imagem precisa ser do jogo da sala. Para baixar, precisa já ter sido enviada e ainda existir.", error: ImageNotFound, kind: not-found }
+          - { id: BR-029, text: "Só imagem PNG, JPEG ou WebP, conferida pelo conteúdo, de até 2 MB.", error: InvalidImage, kind: validation }
+          - { id: BR-030, text: "As imagens de uma sala somam até 20 MB.", error: ImagesTooLarge, kind: rule }
+          - { id: BR-031, text: "A partida só começa depois que todas as imagens do jogo chegarem.", error: ImagesMissing, kind: rule }
 
       - name: Match
         plural: Matches
@@ -253,7 +268,7 @@ bounded_contexts:
           - { name: PlayerJoinedMatch, operation: joinMatch, payload: [{ name: seatNumber, type: integer, required: true }] }
         rules:
           - { id: BR-012, text: "A partida informada precisa existir.", error: MatchNotFound, kind: not-found }
-          - { id: BR-013, text: "Só quem tem assento na sala acessa a partida e o chat dela.", error: NotInMatch, kind: forbidden }
+          - { id: BR-013, text: "Só quem tem assento na sala acessa a partida, o chat e as imagens dela.", error: NotInMatch, kind: forbidden }
           - { id: BR-014, text: "Partida encerrada não aceita jogada, desfazer nem mensagem.", error: MatchFinished, kind: rule }
           - { id: BR-015, text: "Quem saiu da partida só assiste e lê, e não pode ser removido de novo. Exceção: o anfitrião que saiu ainda remove jogador e passa a vez de quem está desconectado.", error: PlayerOut, kind: rule }
           - { id: BR-016, text: "Em jogo com turnos, só quem está na vez age. Mudar dado de jogador (field), sair (exit) e registrar o resultado do grupo (gfim) valem fora da vez.", error: NotYourTurn, kind: rule }
@@ -321,6 +336,8 @@ api:
       - { name: mySeatNumber, type: integer, required: false }
       - { name: matchId, type: uuid, required: false }
       - { name: seats, type: "list:SeatOutput", required: true }
+      - { name: imageKeys, type: "list:string", required: true }          # imagens do jogo, para baixar na espera
+      - { name: missingImageKeys, type: "list:string", required: true }   # as que o anfitrião ainda não enviou, só na espera
       - { name: expiresAt, type: datetime, required: true }
     SeatOutput:
       - { name: number, type: integer, required: true }
@@ -339,6 +356,8 @@ api:
       - { name: allowsPrivateMessages, type: boolean, required: true }
       - { name: boardColumns, type: integer, required: false, min: 2, max: 30 }
       - { name: boardRows, type: integer, required: false, min: 2, max: 30 }
+      - { name: boardImageKey, type: string, required: false, min: 1, max: 64 }      # só letras, números, _ e -
+      - { name: boardImageRatio, type: decimal, required: false, min: 0.05, max: 20 } # altura / largura
       - { name: diceCount, type: integer, required: false, min: 1, max: 10 }
       - { name: diceSides, type: integer, required: false, min: 2, max: 100 }
       - { name: timerSeconds, type: integer, required: false, min: 10, max: 600 }
@@ -359,6 +378,7 @@ api:
       - { name: text, type: text, required: false }
       - { name: color, type: string, required: true }
       - { name: quantity, type: integer, required: true, min: 1, max: 99 }
+      - { name: imageKey, type: string, required: false, min: 1, max: 64 }
     PieceData:
       - { name: key, type: string, required: true }
       - { name: name, type: string, required: true }
@@ -366,6 +386,7 @@ api:
       - { name: color, type: string, required: true }
       - { name: quantity, type: integer, required: true, min: 0, max: 99 }
       - { name: sizePercent, type: integer, required: true, min: 2, max: 30 }
+      - { name: imageKey, type: string, required: false, min: 1, max: 64 }
     PlayerFieldData:
       - { name: key, type: string, required: true }
       - { name: name, type: string, required: true, min: 1, max: 24 }
@@ -568,7 +589,7 @@ api:
       path: /rooms/:code/start
       access: [player]
       response: RoomOutput
-      rules: [BR-002, BR-004, BR-005, BR-006]
+      rules: [BR-002, BR-004, BR-005, BR-006, BR-031]
     - operation: removeSeat
       context: matches
       aggregate: Room
@@ -576,6 +597,20 @@ api:
       path: /rooms/:code/seats/:number
       access: [player]
       rules: [BR-002, BR-005, BR-007, BR-008, BR-014, BR-015]
+    - operation: uploadRoomImage           # corpo é o arquivo, com Content-Type image/*. Reenviar troca a anterior
+      context: matches
+      aggregate: Room
+      method: PUT
+      path: /rooms/:code/images/:key
+      access: [player]
+      rules: [BR-004, BR-005, BR-013, BR-028, BR-029, BR-030]
+    - operation: downloadRoomImage         # responde o arquivo, sem o envelope
+      context: matches
+      aggregate: Room
+      method: GET
+      path: /rooms/:code/images/:key
+      access: [player]
+      rules: [BR-013, BR-028]
 
 # Extensão do formato: tudo que passa pelo Socket.IO (ver A-018)
 realtime:
@@ -650,16 +685,17 @@ frontend:
     - name: rooms                          # nome do convidado, criar sala, entrar com código, sala de espera
       title: Salas
       route: rooms
-      uses: [createGuest, createRoom, getRoomByCode, joinRoom, startRoom, removeSeat]
+      uses: [createGuest, createRoom, getRoomByCode, joinRoom, uploadRoomImage, downloadRoomImage, startRoom, removeSeat]
     - name: matches                        # mesa e chat; a tela fica presa ao próprio assento
       title: Partida
       route: matches
-      uses: [joinMatch, submitAction, dragPiece, undoAction, removeSeat, sendChatMessage, getAllChatMessages, markChatAsRead]
+      uses: [downloadRoomImage, joinMatch, submitAction, dragPiece, undoAction, removeSeat, sendChatMessage, getAllChatMessages, markChatAsRead]
   home: rooms
 
 jobs:
   - { name: transferAbsentHost, context: matches, trigger: "Anfitrião desconectado da partida há 2 minutos. O próximo assento conectado assume.", rules: [] }
-  - { name: expireIdleRooms, context: matches, trigger: "Periódico. Apaga sala, partida e eventos de salas com expiresAt vencido.", rules: [] }
+  - { name: expireIdleRooms, context: matches, trigger: "Periódico. Apaga sala, partida, eventos e imagens de salas com expiresAt vencido.", rules: [] }
+  - { name: deleteLeftoverImages, context: matches, trigger: "Junto com expireIdleRooms. Apaga as imagens de partidas encerradas que falharam no fim da partida.", rules: [] }
 
 non_functional:
   - { id: NF-001, text: "O código da sala tem 6 caracteres, sem 0, O, 1 e I, e há limite de tentativas por IP." }
@@ -674,7 +710,6 @@ non_functional:
   - { id: NF-010, text: "Teste de conservação: o total de cartas é o mesmo depois de qualquer sequência de jogadas." }
 
 out_of_scope:
-  - "Imagens: tabuleiro, cartas e peças por imagem, POST /assets e armazenamento S3. Estão na fase 4 do plano, mas os agents não suportam upload nem download de arquivos."
   - "Modo de um aparelho só, criação e edição de jogos. Continuam no app atual."
   - "Conta, catálogo de jogos na nuvem ou compartilhado."
   - "Busca de partidas com desconhecidos, times e notificações."
@@ -707,14 +742,18 @@ assumptions:
   - { id: A-021, text: "O anfitrião que sai da partida continua no cargo enquanto estiver conectado. Só a ausência de 2 minutos transfere o cargo." }
   - { id: A-022, text: "Hospedagem: API na Vercel, na região de São Paulo, com PostgreSQL no Neon e Redis externo (decisão da Q-010). A Vercel encerra cada conexão quando a função atinge a duração máxima (5 minutos no plano Hobby), então o app reconecta sozinho e envia match:join de novo. Ele usa só o transporte websocket." }
   - { id: A-023, text: "Quem cai sem se despedir continua como conectado por 5 segundos, para a reconexão não piscar na tela dos outros." }
+  - { id: A-024, text: "Imagens vão para o Vercel Blob privado, e o banco guarda só a lista. O anfitrião envia na sala de espera, cada celular baixa uma vez e guarda. A credencial é o token OIDC da Vercel com BLOB_STORE_ID, sem segredo fixo. Fora da Vercel, ficam numa pasta (IMAGES_DIR)." }
+  - { id: A-025, text: "As imagens são apagadas do servidor quando a partida termina ou a sala vence. Quem trocar de celular depois disso não as vê mais." }
+  - { id: A-026, text: "Imagens repetidas em várias cartas usam a mesma chave e sobem uma vez. A cópia do jogo leva só as chaves, com a proporção do tabuleiro." }
 
 open_questions:
   # Q-001 a Q-005 foram respondidas em 28/12/2026. Ver A-015 a A-019.
   - { id: Q-006, question: "Confirma o desfazer limitado? Proposta: jogar carta aberta e descartar podem ser desfeitos. Comprar, virar, dar carta, embaralhar, rolar e sair, não. Com a partida encerrada, nada se desfaz.", impact: "BR-021 e a coluna undo das ações.", blocking: false }
   - { id: Q-007, question: "Um jogador pode mudar o dado privado de outro? Proposta: não, só o público.", impact: "BR-022.", blocking: false }
   - { id: Q-008, question: "Como a sala de espera descobre quem entrou e que a partida começou? O plano não tem evento para isso. Proposta: o app consulta getRoomByCode a cada 3 segundos.", impact: "Intervalo de consulta e limite de frequência dessa rota.", blocking: false }
-  - { id: Q-009, question: "O que fazer com um jogo que usa imagem ao criar uma sala? Proposta: o app avisa e não cria.", impact: "Aviso na criação da sala. O tabuleiro por imagem é o padrão do app atual, então isso afeta muitos jogos.", blocking: false }
+  # Q-009 foi respondida em 29/12/2026. Ver A-024 a A-026.
   # Q-010 foi respondida em 28/12/2026. Ver A-022.
 
 changelog:
+  - { version: 3, date: "2026-12-29", changes: ["Imagens do jogo nas salas: RoomImage, uploadRoomImage, downloadRoomImage, BR-028 a BR-031, A-024 a A-026.", "Q-009 respondida."] }
   - { version: 2, date: "2026-12-28", changes: ["NF-005: várias instâncias com Redis, no lugar de uma sem Redis.", "A-022: hospedagem na Vercel, com Neon e Redis externo.", "A-023: 5 segundos de tolerância na queda de conexão."] }

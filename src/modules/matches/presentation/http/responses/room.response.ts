@@ -4,6 +4,7 @@ import {
   IntField,
   ListField,
   StringField,
+  StringListField,
   UuidField,
 } from '../../../../../shared/presentation/http/fields.js';
 import type { RoomStatus } from '../../../domain/entities/room.js';
@@ -46,6 +47,12 @@ export class RoomResponse {
 
   @ListField(() => SeatResponse, 12)
   readonly seats: SeatResponse[];
+
+  @StringListField()
+  readonly imageKeys: string[];
+
+  @StringListField()
+  readonly missingImageKeys: string[];
 
   @DateTimeField()
   readonly expiresAt: string;

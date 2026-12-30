@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { isOnVercel } from '../../../../shared/utils/is-on-vercel.js';
 import { MatchesService } from './matches.service.js';
+import { RoomImagesService } from './room-images.service.js';
 import { RoomsService } from './rooms.service.js';
 
 const HEARTBEAT_MS = 10_000;
@@ -19,6 +20,7 @@ export class RoomsJobs {
   constructor(
     private readonly rooms: RoomsService,
     private readonly matches: MatchesService,
+    private readonly images: RoomImagesService,
   ) {}
 
   @Interval(HEARTBEAT_MS)
@@ -33,9 +35,10 @@ export class RoomsJobs {
   @Interval(EXPIRATION_CHECK_MS)
   async expireIdleRooms(): Promise<void> {
     if (isOnVercel()) return;
-    await this.runOnce('expireIdleRooms', () =>
-      this.rooms.expireIdleRooms(new Date()),
-    );
+    await this.runOnce('expireIdleRooms', async () => {
+      await this.images.deleteLeftoverImages();
+      await this.rooms.expireIdleRooms(new Date());
+    });
   }
 
   private async runOnce(name: string, job: () => Promise<void>): Promise<void> {

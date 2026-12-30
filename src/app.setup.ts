@@ -7,6 +7,9 @@ import { RealtimeAdapter } from './shared/presentation/ws/realtime.adapter.js';
 /** Um jogo com 500 cartas com texto passa do limite padrão de 100 kB. */
 const BODY_LIMIT = '1mb';
 
+/** Acima da BR-029, para a regra responder com o próprio erro. */
+const IMAGE_LIMIT = '3mb';
+
 /** Sem estas, a API subiria e falharia de um jeito difícil de perceber. */
 function assertDeployable(config: ConfigService): void {
   const missing = ['REDIS_URL', 'CRON_SECRET', 'CORS_ORIGINS'].filter(
@@ -32,6 +35,7 @@ export function setupApp(app: NestExpressApplication): void {
 
   app.setGlobalPrefix('api');
   app.useBodyParser('json', { limit: BODY_LIMIT });
+  app.useBodyParser('raw', { type: 'image/*', limit: IMAGE_LIMIT });
   // Quantos proxies há na frente. Sem isto, todos teriam o IP do proxy.
   app.set('trust proxy', Number(config.get<string>('TRUST_PROXY', '0')));
   app.enableCors({ origin: origins });

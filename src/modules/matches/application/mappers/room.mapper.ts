@@ -1,4 +1,7 @@
-import type { GameDefinition } from '../../domain/entities/game-definition.js';
+import {
+  gameImageKeys,
+  type GameDefinition,
+} from '../../domain/entities/game-definition.js';
 import type { Room } from '../../domain/entities/room.js';
 import type { GameData, RoomOutput } from '../dtos/room.dto.js';
 
@@ -16,6 +19,8 @@ export const toGameDefinition = (game: GameData): GameDefinition => ({
   allowsPrivateMessages: game.allowsPrivateMessages,
   boardColumns: game.boardColumns ?? null,
   boardRows: game.boardRows ?? null,
+  boardImageKey: game.boardImageKey ?? null,
+  boardImageRatio: game.boardImageRatio ?? null,
   diceCount: game.diceCount ?? null,
   diceSides: game.diceSides ?? null,
   timerSeconds: game.timerSeconds ?? null,
@@ -25,22 +30,26 @@ export const toGameDefinition = (game: GameData): GameDefinition => ({
   lossCondition: game.lossCondition ?? null,
   initialHandSize: game.initialHandSize,
   isHandPublic: game.isHandPublic,
-  cards: game.cards.map(({ key, name, suit, text, color, quantity }) => ({
-    key,
-    name,
-    suit: suit ?? null,
-    text: text ?? null,
-    color,
-    quantity,
-  })),
+  cards: game.cards.map(
+    ({ key, name, suit, text, color, quantity, imageKey }) => ({
+      key,
+      name,
+      suit: suit ?? null,
+      text: text ?? null,
+      color,
+      quantity,
+      imageKey: imageKey ?? null,
+    }),
+  ),
   pieces: game.pieces.map(
-    ({ key, name, shape, color, quantity, sizePercent }) => ({
+    ({ key, name, shape, color, quantity, sizePercent, imageKey }) => ({
       key,
       name,
       shape,
       color,
       quantity,
       sizePercent,
+      imageKey: imageKey ?? null,
     }),
   ),
   playerFields: game.playerFields.map(
@@ -60,7 +69,11 @@ export const toGameDefinition = (game: GameData): GameDefinition => ({
   })),
 });
 
-export const toRoomOutput = (room: Room, guestId: string): RoomOutput => ({
+export const toRoomOutput = (
+  room: Room,
+  guestId: string,
+  missingImageKeys: readonly string[],
+): RoomOutput => ({
   id: room.id.value,
   code: room.code,
   status: room.status,
@@ -71,5 +84,7 @@ export const toRoomOutput = (room: Room, guestId: string): RoomOutput => ({
   mySeatNumber: room.seatOf(guestId)?.number ?? null,
   matchId: room.matchId,
   seats: room.seats.map(({ number, name }) => ({ number, name })),
+  imageKeys: gameImageKeys(room.game),
+  missingImageKeys,
   expiresAt: room.expiresAt.toISOString(),
 });

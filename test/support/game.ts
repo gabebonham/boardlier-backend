@@ -16,6 +16,8 @@ export const aGame = (
   allowsPrivateMessages: true,
   boardColumns: 8,
   boardRows: 8,
+  boardImageKey: null,
+  boardImageRatio: null,
   diceCount: 2,
   diceSides: 6,
   timerSeconds: 60,
@@ -32,6 +34,7 @@ export const aGame = (
     text: null,
     color: '#e94f37',
     quantity: 1,
+    imageKey: null,
   })),
   pieces: [
     {
@@ -41,6 +44,7 @@ export const aGame = (
       color: '#3f88c5',
       quantity: 2,
       sizePercent: 8,
+      imageKey: null,
     },
     {
       key: 'free',
@@ -49,6 +53,7 @@ export const aGame = (
       color: '#44bba4',
       quantity: 0,
       sizePercent: 5,
+      imageKey: null,
     },
   ],
   playerFields: [
@@ -70,3 +75,10 @@ export const aGame = (
   startingPieces: [{ pieceKey: 'pawn', x: 10, y: 20.5, rotation: 0 }],
   ...overrides,
 });
+
+/** Só o começo é de PNG de verdade: o servidor não decodifica a imagem. */
+export function aPng(size = 64): Buffer {
+  const content = Buffer.alloc(size, 7);
+  content.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return content;
+}

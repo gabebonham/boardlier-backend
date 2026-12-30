@@ -41,6 +41,7 @@ describe('REST', () => {
       '/api/health',
       '/api/rooms',
       '/api/rooms/{code}',
+      '/api/rooms/{code}/images/{key}',
       '/api/rooms/{code}/join',
       '/api/rooms/{code}/seats/{number}',
       '/api/rooms/{code}/start',

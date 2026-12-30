@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, StreamableFile } from '@nestjs/common';
 import type {
   CallHandler,
   ExecutionContext,
@@ -23,13 +23,18 @@ export class ResponseInterceptor<T> implements NestInterceptor<
 
     const response = context.switchToHttp().getResponse<Response>();
     return next.handle().pipe(
-      map((data) => ({
-        success: true,
-        data: data ?? null,
-        error: null,
-        errorCode: null,
-        statusCode: response.statusCode,
-      })),
+      map((data) =>
+        // Arquivo sai como é, sem envelope.
+        data instanceof StreamableFile
+          ? data
+          : {
+              success: true,
+              data: data ?? null,
+              error: null,
+              errorCode: null,
+              statusCode: response.statusCode,
+            },
+      ),
     );
   }
 }

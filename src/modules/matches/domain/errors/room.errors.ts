@@ -95,3 +95,43 @@ export class InvalidGameDefinitionError extends DomainError {
   readonly kind = 'validation';
   readonly code = 'InvalidGameDefinition';
 }
+
+/** BR-028 */
+export class ImageNotFoundError extends DomainError {
+  readonly kind = 'not-found';
+  readonly code = 'ImageNotFound';
+
+  constructor() {
+    super('Imagem não encontrada.');
+  }
+}
+
+/** BR-029 */
+export class InvalidImageError extends DomainError {
+  readonly kind = 'validation';
+  readonly code = 'InvalidImage';
+
+  constructor() {
+    super('Envie uma imagem PNG, JPEG ou WebP de até 2 MB.');
+  }
+}
+
+/** BR-030 */
+export class ImagesTooLargeError extends DomainError {
+  readonly kind = 'rule';
+  readonly code = 'ImagesTooLarge';
+
+  constructor() {
+    super('As imagens de uma sala somam no máximo 20 MB.');
+  }
+}
+
+/** BR-031 */
+export class ImagesMissingError extends DomainError {
+  readonly kind = 'rule';
+  readonly code = 'ImagesMissing';
+
+  constructor() {
+    super('Ainda faltam imagens do jogo para começar.');
+  }
+}

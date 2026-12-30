@@ -1,3 +1,5 @@
+import { applyDecorators } from '@nestjs/common';
+import { Matches } from 'class-validator';
 import {
   BooleanField,
   EnumField,
@@ -25,6 +27,10 @@ const optional = true;
 /** Tamanhos de texto e de lista sem limite no contrato vêm da NF-002. */
 const KEY = { min: 1, max: 64 };
 
+/** Vira nome de arquivo e parte do endereço, por isso só letras e números. */
+const ImageKeyField = () =>
+  applyDecorators(StringField({ ...KEY, optional }), Matches(/^[\w-]+$/));
+
 export class CardDataDto {
   @StringField(KEY)
   readonly key: string;
@@ -43,6 +49,9 @@ export class CardDataDto {
 
   @IntField({ min: 1, max: 99 })
   readonly quantity: number;
+
+  @ImageKeyField()
+  readonly imageKey?: string | null;
 }
 
 export class PieceDataDto {
@@ -63,6 +72,9 @@ export class PieceDataDto {
 
   @IntField({ min: 2, max: 30 })
   readonly sizePercent: number;
+
+  @ImageKeyField()
+  readonly imageKey?: string | null;
 }
 
 export class PlayerFieldDataDto {
@@ -132,6 +144,12 @@ export class GameDataDto {
 
   @IntField({ min: 2, max: 30, optional })
   readonly boardRows?: number | null;
+
+  @ImageKeyField()
+  readonly boardImageKey?: string | null;
+
+  @NumberField({ min: 0.05, max: 20, optional })
+  readonly boardImageRatio?: number | null;
 
   @IntField({ min: 1, max: 10, optional })
   readonly diceCount?: number | null;

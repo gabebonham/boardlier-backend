@@ -6,7 +6,10 @@ import { DomainError } from '../../../../shared/domain/domain-error.js';
 import { GuestsService } from '../../../identity/index.js';
 import { Match } from '../../domain/entities/match.js';
 import { Room } from '../../domain/entities/room.js';
-import { RoomNotFoundError } from '../../domain/errors/room.errors.js';
+import {
+  ImagesMissingError,
+  RoomNotFoundError,
+} from '../../domain/errors/room.errors.js';
 import { MATCH_REPOSITORY } from '../../domain/repositories/match.repository.js';
 import type { MatchRepository } from '../../domain/repositories/match.repository.js';
 import { ROOM_REPOSITORY } from '../../domain/repositories/room.repository.js';
@@ -17,6 +20,7 @@ import type { CreateRoomInput, RoomOutput } from '../dtos/room.dto.js';
 import { toGameDefinition, toRoomOutput } from '../mappers/room.mapper.js';
 import { LiveMatches } from './live-matches.js';
 import { MatchPresence } from './match-presence.js';
+import { RoomImagesService } from './room-images.service.js';
 
 /** Sem 0, O, 1 e I, que se confundem (NF-001). */
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -33,6 +37,7 @@ export class RoomsService {
     private readonly guests: GuestsService,
     private readonly live: LiveMatches,
     private readonly presence: MatchPresence,
+    private readonly images: RoomImagesService,
     @Inject(ROOM_REPOSITORY) private readonly rooms: RoomRepository,
     @Inject(MATCH_REPOSITORY) private readonly matches: MatchRepository,
     @Inject(RANDOMNESS) private readonly random: Randomness,
@@ -54,7 +59,7 @@ export class RoomsService {
         },
         new Date(),
       );
-      if (await this.rooms.addRoom(room)) return toRoomOutput(room, user.id);
+      if (await this.rooms.addRoom(room)) return this.toOutput(room, user);
     }
     throw new Error('Nenhum código de sala livre encontrado');
   }
@@ -63,7 +68,7 @@ export class RoomsService {
     code: string,
     user: AuthenticatedUser,
   ): Promise<RoomOutput> {
-    return toRoomOutput(await this.findRoom(code), user.id);
+    return this.toOutput(await this.findRoom(code), user);
   }
 
   async joinRoom(code: string, user: AuthenticatedUser): Promise<RoomOutput> {
@@ -73,13 +78,15 @@ export class RoomsService {
         room.join({ guestId: guest.id, name: guest.name }, new Date());
         await this.rooms.updateRoom(room.id.value, room);
       }
-      return toRoomOutput(room, user.id);
+      return this.toOutput(room, user);
     });
   }
 
   startRoom(code: string, user: AuthenticatedUser): Promise<RoomOutput> {
     return this.withRoom(code, async (room) => {
       room.assertCanStart(user.id);
+      const missing = await this.images.missingImageKeys(room);
+      if (missing.length > 0) throw new ImagesMissingError();
       const now = new Date();
       const match = Match.create(
         {
@@ -93,7 +100,7 @@ export class RoomsService {
       );
       room.start(user.id, match.id.value, now);
       await this.matches.addMatch(match, room);
-      return toRoomOutput(room, user.id);
+      return this.toOutput(room, user);
     });
   }
 
@@ -132,16 +139,38 @@ export class RoomsService {
     }
   }
 
-  /** Job: apaga salas sem atividade há 7 dias. */
+  /** Job: apaga salas sem atividade há 7 dias, com as imagens. */
   async expireIdleRooms(now: Date): Promise<void> {
     for (;;) {
       const expired = await this.rooms.findExpiredRooms(now, EXPIRED_BATCH);
-      for (const { id } of expired) await this.expireRoom(id.value, now);
-      if (expired.length > 0) {
-        this.logger.log(`${expired.length} sala(s) vencida(s) apagada(s)`);
+      let failures = 0;
+      for (const { id } of expired) {
+        try {
+          await this.expireRoom(id.value, now);
+        } catch (error) {
+          // Uma sala que falha não impede as outras. Fica para a próxima vez.
+          failures += 1;
+          this.logger.error(error instanceof Error ? error.stack : error);
+        }
       }
+      if (expired.length > 0) {
+        this.logger.log(
+          `${expired.length - failures} sala(s) vencida(s) apagada(s)`,
+        );
+      }
+      if (failures > 0) return;
       if (expired.length < EXPIRED_BATCH) return;
     }
+  }
+
+  /** Depois do começo, nada pode faltar, e no fim as imagens são apagadas. */
+  private async toOutput(
+    room: Room,
+    user: AuthenticatedUser,
+  ): Promise<RoomOutput> {
+    const missing =
+      room.status === 'WAITING' ? await this.images.missingImageKeys(room) : [];
+    return toRoomOutput(room, user.id, missing);
   }
 
   private async transferHostOf(matchId: string, now: Date): Promise<void> {
@@ -163,6 +192,8 @@ export class RoomsService {
       const room = await this.rooms.findRoomById(roomId);
       if (!room?.isExpired(now)) return;
       room.expire(now);
+      // Antes da sala: apagá-la leva junto a lista das imagens.
+      await this.images.deleteRoomImages(room);
       await this.rooms.deleteRoom(roomId);
       afterCommit(async () => {
         if (room.matchId) this.live.forget(room.matchId);

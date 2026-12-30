@@ -128,3 +128,6 @@ export const ListField = (type: () => new () => object, max: number) =>
     ValidateNested({ each: true }),
     Type(type),
   );
+
+/** Só para respostas. */
+export const StringListField = () => ApiProperty({ type: [String] });

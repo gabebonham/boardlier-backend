@@ -3,6 +3,7 @@ import { UniqueEntityId } from '../../../../shared/domain/unique-entity-id.js';
 import {
   HostCannotBeRemovedError,
   HostOnlyError,
+  ImageNotFoundError,
   NotEnoughPlayersError,
   RoomAlreadyStartedError,
   RoomFullError,
@@ -11,6 +12,7 @@ import {
 import { RoomExpiredEvent } from '../events/match.events.js';
 import {
   assertGameDefinition,
+  gameImageKeys,
   type GameDefinition,
 } from './game-definition.js';
 
@@ -124,6 +126,15 @@ export class Room extends AggregateRoot<RoomProps> {
     this.props.status = 'STARTED';
     this.props.matchId = matchId;
     this.touch(now);
+  }
+
+  /** Depois do começo, as imagens não mudam. */
+  assertCanAddImage(guestId: string, key: string): void {
+    this.assertHost(guestId);
+    if (this.props.status !== 'WAITING') throw new RoomAlreadyStartedError();
+    if (!gameImageKeys(this.props.game).includes(key)) {
+      throw new ImageNotFoundError();
+    }
   }
 
   assertCanRemove(guestId: string, seatNumber: number): void {

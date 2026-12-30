@@ -18,6 +18,7 @@ import type { MatchPresenceOutput } from '../dtos/match.dto.js';
 import { MATCH_NOTIFIER } from '../ports/match-notifier.js';
 import type { MatchNotifier } from '../ports/match-notifier.js';
 import { MatchPresence } from './match-presence.js';
+import { RoomImagesService } from './room-images.service.js';
 
 export interface LiveMatch {
   readonly match: Match;
@@ -52,6 +53,7 @@ export class LiveMatches {
     @Inject(EXCLUSIVE_RUNNER) private readonly runner: ExclusiveRunner,
     @Inject(CLUSTER_BUS) private readonly bus: ClusterBus,
     private readonly presence: MatchPresence,
+    private readonly images: RoomImagesService,
   ) {
     bus.subscribe<{ matchId: string }>(MATCH_CHANGED, ({ matchId }) => {
       this.refresh(matchId).catch((error: unknown) =>
@@ -135,6 +137,9 @@ export class LiveMatches {
     afterCommit(async () => {
       this.sendViews(live);
       await this.bus.publish(MATCH_CHANGED, { matchId: match.id.value });
+      if (match.status === 'FINISHED') {
+        await this.images.tryDeleteRoomImages(room);
+      }
     });
   }
 

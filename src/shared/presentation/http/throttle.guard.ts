@@ -19,8 +19,15 @@ const WINDOW_MS = 60_000;
 /** Doze celulares na mesma rede consultando a sala a cada 3 s = 240 por minuto. */
 const DEFAULT_LIMIT = 600;
 
+interface RouteLimit {
+  readonly limit: number;
+  /** Conta por instância, sem gastar o Redis. Para rota muito chamada. */
+  readonly isLocal: boolean;
+}
+
 /** Limite por minuto e por IP, só desta rota. */
-export const Throttle = (limit: number) => SetMetadata(THROTTLE, limit);
+export const Throttle = (limit: number, { isLocal = false } = {}) =>
+  SetMetadata<string, RouteLimit>(THROTTLE, { limit, isLocal });
 
 /**
  * Limite de frequência do REST (NF-002). O do socket fica no `WsHandler`. O geral
@@ -38,17 +45,18 @@ export class ThrottleGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     if (context.getType() !== 'http') return true;
     const ip = getClientIp(context.switchToHttp().getRequest<Request>());
-    const routeLimit = this.reflector.get<number | undefined>(
+    const routeLimit = this.reflector.get<RouteLimit | undefined>(
       THROTTLE,
       context.getHandler(),
     );
-    const count = routeLimit
-      ? await this.shared.add(
-          `${context.getClass().name}.${context.getHandler().name}:${ip}`,
-          WINDOW_MS,
-        )
-      : this.local.add(ip, WINDOW_MS);
-    if (count > (routeLimit ?? DEFAULT_LIMIT)) {
+    const key = routeLimit
+      ? `${context.getClass().name}.${context.getHandler().name}:${ip}`
+      : ip;
+    const count =
+      routeLimit && !routeLimit.isLocal
+        ? await this.shared.add(key, WINDOW_MS)
+        : this.local.add(key, WINDOW_MS);
+    if (count > (routeLimit?.limit ?? DEFAULT_LIMIT)) {
       throw new HttpException(
         'Muitos pedidos. Tente de novo em um minuto.',
         HttpStatus.TOO_MANY_REQUESTS,

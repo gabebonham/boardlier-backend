@@ -1,6 +1,6 @@
 # Arquitetura do boardlier-backend
 
-Servidor de salas, partidas e chat do Boardlier. NestJS 12, Prisma 7, PostgreSQL 16, Redis e Socket.IO, em DDD e monólito modular. Roda na Vercel, com várias instâncias, ou em um servidor só, sem Redis.
+Servidor de salas, partidas e chat do Boardlier. NestJS 12, Prisma 7, PostgreSQL 16, Redis, Vercel Blob e Socket.IO, em DDD e monólito modular. Roda na Vercel, com várias instâncias, ou em um servidor só, sem Redis.
 
 O contrato é a fonte da verdade: `docs/contract/project-contract.yaml`.
 
@@ -31,6 +31,7 @@ npm run start:dev
 | `REDIS_URL` | Endereço TCP com TLS (`rediss://`). API REST não serve |
 | `JWT_SECRET` | Pelo menos 32 caracteres |
 | `JWT_EXPIRES_IN`, `JWT_ISSUER`, `JWT_AUDIENCE` | `30d`, `boardlier`, `boardlier-app` |
+| `BLOB_STORE_ID` | Vercel Blob **privado**. A Vercel preenche ao ligar o Blob ao projeto. Não precisa de `BLOB_READ_WRITE_TOKEN` |
 | `CRON_SECRET` | Texto aleatório. A Vercel o envia no cron |
 | `CORS_ORIGINS` | Origem do APK. Vale também para o socket |
 
@@ -38,6 +39,7 @@ npm run start:dev
 - `TRUST_PROXY` não é usado na Vercel: o IP vem de `x-vercel-forwarded-for`.
 - O Swagger (`/docs`) só existe fora da Vercel.
 - **Preview e produção não podem dividir banco nem Redis.**
+- Sem o Blob, a API sobe, mas enviar e baixar imagem responde 500.
 
 | Comando | O que faz |
 |---|---|
@@ -55,8 +57,10 @@ npm run start:dev
 | `matches` | `createRoom` | `POST /api/rooms` | BR-001, BR-009, BR-010, BR-011 | implementado |
 | `matches` | `getRoomByCode` | `GET /api/rooms/:code` | BR-002 | implementado |
 | `matches` | `joinRoom` | `POST /api/rooms/:code/join` | BR-001, BR-002, BR-003, BR-004 | implementado |
-| `matches` | `startRoom` | `POST /api/rooms/:code/start` | BR-002, BR-004, BR-005, BR-006 | implementado |
+| `matches` | `startRoom` | `POST /api/rooms/:code/start` | BR-002, BR-004, BR-005, BR-006, BR-031 | implementado |
 | `matches` | `removeSeat` | `DELETE /api/rooms/:code/seats/:number` | BR-002, BR-005, BR-007, BR-008, BR-014, BR-015 | implementado |
+| `matches` | `uploadRoomImage` | `PUT /api/rooms/:code/images/:key` | BR-004, BR-005, BR-013, BR-028, BR-029, BR-030 | implementado |
+| `matches` | `downloadRoomImage` | `GET /api/rooms/:code/images/:key` | BR-013, BR-028 | implementado |
 
 Também há `GET /api/health`, que confere o banco (NF-006).
 
@@ -88,7 +92,8 @@ Também há `GET /api/health`, que confere o banco (NF-006).
 |---|---|---|
 | `heartbeat` | A cada 10 s, em toda instância | Renova a presença e reenvia visão ou presença que não chegou |
 | `transferAbsentHost` | Junto com o `heartbeat` | Anfitrião desconectado há 2 minutos: o próximo assento conectado assume |
-| `expireIdleRooms` | Cron diário na Vercel, ou a cada hora fora dela | Apaga salas sem atividade há 7 dias |
+| `expireIdleRooms` | Cron diário na Vercel, ou a cada hora fora dela | Apaga salas sem atividade há 7 dias, com as imagens |
+| `deleteLeftoverImages` | Junto com `expireIdleRooms` | Apaga imagens de partidas encerradas que falharam na hora |
 
 ### Regras
 
@@ -105,6 +110,10 @@ Também há `GET /api/health`, que confere o banco (NF-006).
 | BR-009 | matches | `InvalidPlayerRange` | `game-definition.ts` | O mínimo de jogadores não pode ser maior que o máximo. |
 | BR-010 | matches | `TooManyCards` | `game-definition.ts` | Um jogo tem no máximo 500 cartas diferentes. |
 | BR-011 | matches | `InvalidGameDefinition` | `game-definition.ts` | A cópia do jogo precisa ser coerente: chaves sem repetição, peças iniciais que existem e as opções de cada instrumento ligado preenchidas (tabuleiro, dados, ampulheta, condição de vitória ou de derrota). |
+| BR-028 | matches | `ImageNotFound` | `room.ts`, `room-images.service.ts` | A imagem precisa ser do jogo da sala. Para baixar, precisa já ter sido enviada e ainda existir. |
+| BR-029 | matches | `InvalidImage` | `room-image.ts` | Só imagem PNG, JPEG ou WebP, conferida pelo conteúdo, de até 2 MB. |
+| BR-030 | matches | `ImagesTooLarge` | `room-image.ts` | As imagens de uma sala somam até 20 MB. |
+| BR-031 | matches | `ImagesMissing` | `rooms.service.ts` | A partida só começa depois que todas as imagens do jogo chegarem. |
 | BR-012 | matches | `MatchNotFound` | `live-matches.ts` | A partida informada precisa existir. |
 | BR-013 | matches | `NotInMatch` | `matches.service.ts` | Só quem tem assento na sala acessa a partida e o chat dela. |
 | BR-014 | matches | `MatchFinished` | `match.ts` | Partida encerrada não aceita jogada, desfazer nem mensagem. |
@@ -167,6 +176,15 @@ Se a gravação falha, a cópia em memória é descartada e nada é enviado.
 - O `cardId` muda ao embaralhar, ao entrar virada na mesa e ao sair virada dela.
 - A jogada desfeita e o próprio desfazer não aparecem em `recentActions`.
 - `match-privacy.spec.ts` joga 360 partidas aleatórias e procura vazamento em cada visão. **Campo novo no estado ou na visão exige atualizar esse teste.**
+
+### Imagens
+
+- A cópia do jogo leva só chaves (`boardImageKey`, `imageKey`). O arquivo sobe à parte, um por pedido, na sala de espera.
+- `ImageStorage` tem duas versões: `BlobImageStorage` na Vercel e `FileImageStorage` fora dela.
+- **O arquivo sai antes da lista.** Se o Blob falhar, `room_images` continua no banco e o job tenta de novo.
+- No fim da partida, a exclusão roda depois das visões. O erro só vai para o log.
+- Sala inexistente e sala alheia respondem `NotInMatch`, para a rota não servir de busca de códigos.
+- `StreamableFile` é a única resposta HTTP sem o envelope `ApiResponse`.
 
 ### Socket para quem faz o app
 
@@ -272,8 +290,8 @@ Checklist:
 - **`x` e `y` são números**, e não texto como o agent prevê para `decimal`: o app calcula posição o tempo todo.
 - **`game`, `state` e `previousState` são JSONB.** `previousState` só existe quando a última jogada pode ser desfeita.
 - **Partidas com alguém conectado ficam em memória**, mas só para não reler o estado: o `seq` é conferido no banco a cada jogada.
-- **Tamanhos que o contrato não define** (NF-002): chave 64, nome de carta ou peça 100, texto de carta 1.000, valor de dado 200; até 200 modelos de peça, 50 dados do jogador e 500 peças iniciais; pedido REST de 1 MB e de socket de 16 kB.
-- **Frequência:** REST com 600 pedidos por minuto por IP, 60 para criar convidado e 20 códigos de sala errados a cada 10 minutos. Socket com 20 eventos por segundo e rajada de 40; o excesso responde `TooFast`. O limite geral do REST conta por instância; os outros, no Redis. O do chat (BR-027) conta no banco.
+- **Tamanhos que o contrato não define** (NF-002): chave 64, nome de carta ou peça 100, texto de carta 1.000, valor de dado 200; até 200 modelos de peça, 50 dados do jogador e 500 peças iniciais; pedido REST de 1 MB, de imagem de 3 MB e de socket de 16 kB; até 200 imagens por jogo.
+- **Frequência:** REST com 600 pedidos por minuto por IP, 60 para criar convidado e 20 códigos de sala errados a cada 10 minutos. Imagens têm limite próprio, de 3.000 por minuto em cada instância. Socket com 20 eventos por segundo e rajada de 40; o excesso responde `TooFast`. O limite geral do REST conta por instância; os outros, no Redis. O do chat (BR-027) conta no banco.
 - **Limites próprios em vez de `@nestjs/throttler`:** a versão 6 é CommonJS e não funciona aqui.
 - **Peças iniciais acima da quantidade do modelo** são recusadas como `InvalidGameDefinition`.
 - **Dado numérico com texto** é recusado como `InvalidPayload`.
@@ -281,7 +299,7 @@ Checklist:
 
 ## 7. Pendências
 
-- **Q-009:** o app precisa avisar e não criar sala para jogo com imagem. O servidor não aceita imagem.
+- **Vercel Blob:** os testes usam a pasta local. Só o deploy confirma o Blob e o token OIDC.
 - **Primeiro deploy:** só ele confirma o socket, o cron, o IP e as migrations na Vercel.
 - **Tamanho do jogo:** 500 cartas com 99 cópias são 49.500 cartas gravadas a cada jogada. O contrato permite; um limite no total evitaria abuso.
 - **Peça livre e mensagem de jogada** não têm limite por partida.
